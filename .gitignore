@@ -1,0 +1,9 @@
+/terraform-provider-opsbox
+/terraform-provider-opsbox.exe
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+*.coverage
