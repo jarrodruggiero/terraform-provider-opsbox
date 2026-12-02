@@ -8,6 +8,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -36,11 +39,12 @@ type testBox struct {
 	env         map[string]savedEnv
 	key         client.SSHKey
 	generations byte
+	maxFileSize int64
 }
 
 func startTestBox(t *testing.T) *testBox {
 	t.Helper()
-	box := &testBox{files: make(map[string][]byte), env: make(map[string]savedEnv)}
+	box := &testBox{files: make(map[string][]byte), env: make(map[string]savedEnv), maxFileSize: 2 << 20}
 	box.Server = httptest.NewServer(http.HandlerFunc(box.handle))
 	t.Cleanup(box.Close)
 	return box
@@ -75,6 +79,16 @@ func (b *testBox) handle(w http.ResponseWriter, r *http.Request) {
 	defer b.mu.Unlock()
 
 	switch kind {
+	case "limits":
+		if b.maxFileSize == 0 {
+			missing(w, "Not found.")
+			return
+		}
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		respond(w, map[string]int64{"max_file_size_bytes": b.maxFileSize})
 	case "files":
 		b.handleFile(w, r, name)
 	case "environment":
@@ -89,6 +103,10 @@ func (b *testBox) handle(w http.ResponseWriter, r *http.Request) {
 func (b *testBox) handleFile(w http.ResponseWriter, r *http.Request, name string) {
 	switch r.Method {
 	case http.MethodPut:
+		if b.maxFileSize > 0 && r.ContentLength > b.maxFileSize {
+			http.Error(w, "file exceeds upload limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		value, err := io.ReadAll(r.Body)
 		if err != nil || r.Header.Get("Content-Type") != "application/octet-stream" {
 			http.Error(w, "invalid fixture upload", http.StatusBadRequest)
@@ -254,6 +272,64 @@ resource "opsbox_file" "kubeconfig" {
 			ImportStateVerify:                    true,
 			ImportStateVerifyIdentifierAttribute: "path",
 			ImportStateVerifyIgnore:              []string{"content_version"},
+		},
+	}))
+}
+
+func TestFileUploadLimitUsesServerConfiguration(t *testing.T) {
+	box := startTestBox(t)
+	const size = (1 << 20) + 1
+	box.mu.Lock()
+	box.maxFileSize = size - 1
+	box.mu.Unlock()
+	input := filepath.Join(t.TempDir(), "binary")
+	if err := os.WriteFile(input, make([]byte, size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := providerBlock(box) + fmt.Sprintf(`
+resource "opsbox_file" "large" {
+  path              = "large"
+  content_base64_wo = filebase64(%q)
+  content_version   = 1
+}
+`, input)
+	resource.Test(t, terraformCase(box, []resource.TestStep{
+		{
+			Config:      config,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("File exceeds the opsbox upload limit"),
+		},
+		{
+			PreConfig: func() {
+				box.mu.Lock()
+				defer box.mu.Unlock()
+				if len(box.files) != 0 {
+					t.Error("planning uploaded a file")
+				}
+				box.maxFileSize = size
+			},
+			Config: config,
+			Check:  resource.TestCheckResourceAttr("opsbox_file.large", "size", fmt.Sprint(size)),
+		},
+		{
+			PreConfig: func() {
+				box.mu.Lock()
+				defer box.mu.Unlock()
+				box.maxFileSize = 1
+			},
+			Config: config,
+			ConfigPlanChecks: resource.ConfigPlanChecks{
+				PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()},
+			},
+		},
+		{
+			PreConfig: func() {
+				box.mu.Lock()
+				defer box.mu.Unlock()
+				box.maxFileSize = 0
+			},
+			Config: strings.Replace(config, "content_version   = 1", "content_version   = 2", 1),
+			Check:  resource.TestCheckResourceAttr("opsbox_file.large", "content_version", "2"),
 		},
 	}))
 }

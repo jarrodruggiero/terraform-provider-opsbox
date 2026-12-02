@@ -18,10 +18,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const (
-	MaxFileSize = 1 << 20
-	maxResponse = 64 << 10
-)
+const maxResponse = 64 << 10
 
 var (
 	ErrNotFound = errors.New("opsbox resource not found")
@@ -178,6 +175,25 @@ func decode(body io.Reader, result any) error {
 	return nil
 }
 
+// FileSizeLimit returns zero when the server predates the limits endpoint.
+func (c *Client) FileSizeLimit(ctx context.Context) (int64, error) {
+	var result struct {
+		MaxFileSizeBytes int64 `json:"max_file_size_bytes"`
+	}
+	err := c.request(ctx, http.MethodGet, "limits", "", nil, &result, "")
+	var status *statusError
+	if errors.As(err, &status) && status.code == http.StatusNotFound {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if result.MaxFileSizeBytes < 1 {
+		return 0, errors.New("opsbox API returned an invalid file size limit")
+	}
+	return result.MaxFileSizeBytes, nil
+}
+
 func (c *Client) File(ctx context.Context, path string) (File, error) {
 	var result File
 	if err := ValidatePath(path); err != nil {
@@ -192,10 +208,11 @@ func (c *Client) PutFile(ctx context.Context, path string, content []byte) (File
 	if err := ValidatePath(path); err != nil {
 		return result, err
 	}
-	if len(content) > MaxFileSize {
-		return result, errors.New("file content exceeds the opsbox 1 MiB upload limit")
-	}
 	err := c.request(ctx, http.MethodPut, "files/"+path, "application/octet-stream", content, &result, "")
+	var status *statusError
+	if errors.As(err, &status) && status.code == http.StatusRequestEntityTooLarge {
+		return result, fmt.Errorf("opsbox or its proxy rejected the %d-byte file (HTTP 413); check the configured upload limit", len(content))
+	}
 	if err := fileResult(result, path, err); err != nil {
 		return result, err
 	}
@@ -206,7 +223,7 @@ func (c *Client) PutFile(ctx context.Context, path string, content []byte) (File
 }
 
 func fileResult(result File, path string, err error) error {
-	if err == nil && (result.Path != path || result.Revision == "" || result.Size < 0 || result.Size > MaxFileSize) {
+	if err == nil && (result.Path != path || result.Revision == "" || result.Size < 0) {
 		return errors.New("opsbox API returned invalid file metadata")
 	}
 	return err

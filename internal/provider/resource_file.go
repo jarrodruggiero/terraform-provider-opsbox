@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/resourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -47,7 +48,7 @@ func (r *fileResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *fileResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a file of up to 1 MiB under the opsbox user's home directory.",
+		MarkdownDescription: "Manages a file under the opsbox user's home directory. The opsbox server controls the upload limit.",
 		Attributes: map[string]schema.Attribute{
 			"path": schema.StringAttribute{
 				Required:            true,
@@ -90,17 +91,39 @@ func (r *fileResource) ConfigValidators(context.Context) []resource.ConfigValida
 }
 
 func (r *fileResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
-	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+	if req.Plan.Raw.IsNull() {
 		return
 	}
-	var current fileModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &current)...)
-	if resp.Diagnostics.HasError() || !current.Drifted.ValueBool() {
+	if !req.State.Raw.IsNull() {
+		var current fileModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &current)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if current.Drifted.ValueBool() {
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("revision"), types.StringUnknown())...)
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("size"), types.Int64Unknown())...)
+			resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("drifted"), false)...)
+		} else if req.Plan.Raw.Equal(req.State.Raw) {
+			return
+		}
+	}
+	if resp.Diagnostics.HasError() || r.client == nil {
 		return
 	}
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("revision"), types.StringUnknown())...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("size"), types.Int64Unknown())...)
-	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("drifted"), false)...)
+	content, attr, known := readFileContent(ctx, req.Config, &resp.Diagnostics)
+	if !known {
+		return
+	}
+	limit, err := r.client.FileSizeLimit(ctx)
+	if err != nil {
+		resp.Diagnostics.AddError("Could not read opsbox upload limit", err.Error())
+		return
+	}
+	if limit > 0 && int64(len(content)) > limit {
+		resp.Diagnostics.AddAttributeError(attr, "File exceeds the opsbox upload limit",
+			fmt.Sprintf("The file contains %d bytes and this opsbox accepts up to %d bytes per upload.", len(content), limit))
+	}
 }
 
 func (r *fileResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -111,27 +134,46 @@ func (r *fileResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	r.apply(ctx, req.Config, req.Plan, &resp.State, &resp.Diagnostics)
 }
 
+func readFileContent(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) ([]byte, path.Path, bool) {
+	var text, encoded types.String
+	textAttr, encodedAttr := path.Root("content_wo"), path.Root("content_base64_wo")
+	diags.Append(config.GetAttribute(ctx, textAttr, &text)...)
+	diags.Append(config.GetAttribute(ctx, encodedAttr, &encoded)...)
+	attr := textAttr
+	if !encoded.IsNull() {
+		attr = encodedAttr
+	}
+	if diags.HasError() || text.IsUnknown() || encoded.IsUnknown() {
+		return nil, attr, false
+	}
+	if text.IsNull() == encoded.IsNull() {
+		diags.AddError("Invalid file contents", "Provide one value in content_wo or content_base64_wo.")
+		return nil, attr, false
+	}
+	if encoded.IsNull() {
+		return []byte(text.ValueString()), attr, true
+	}
+	content, err := base64.StdEncoding.Strict().DecodeString(encoded.ValueString())
+	if err != nil {
+		diags.AddAttributeError(attr, "Invalid base64", "Supply standard base64-encoded file data.")
+		return nil, attr, false
+	}
+	return content, attr, true
+}
+
 func (r *fileResource) apply(ctx context.Context, config tfsdk.Config, plan tfsdk.Plan, state *tfsdk.State, diags *diag.Diagnostics) {
 	var model fileModel
-	var text, encoded types.String
 	diags.Append(plan.Get(ctx, &model)...)
-	diags.Append(config.GetAttribute(ctx, path.Root("content_wo"), &text)...)
-	diags.Append(config.GetAttribute(ctx, path.Root("content_base64_wo"), &encoded)...)
 	if diags.HasError() {
 		return
 	}
-	if text.IsUnknown() || encoded.IsUnknown() || text.IsNull() == encoded.IsNull() {
-		diags.AddError("Invalid file contents", "Provide one known value in content_wo or content_base64_wo.")
+	content, attr, known := readFileContent(ctx, config, diags)
+	if diags.HasError() {
 		return
 	}
-	content := []byte(text.ValueString())
-	if !encoded.IsNull() {
-		var err error
-		content, err = base64.StdEncoding.Strict().DecodeString(encoded.ValueString())
-		if err != nil {
-			diags.AddAttributeError(path.Root("content_base64_wo"), "Invalid base64", "Supply standard base64-encoded file data.")
-			return
-		}
+	if !known {
+		diags.AddAttributeError(attr, "Unknown file contents", "The file contents must be available when Terraform applies the change.")
+		return
 	}
 
 	result, err := r.client.PutFile(ctx, model.Path.ValueString(), content)

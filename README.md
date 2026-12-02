@@ -18,8 +18,16 @@ plain HTTP endpoint on a trusted connection.
 | `opsbox_environment` | `name`, `value_wo`, `value_version`, and optional `hidden` | `effective_hidden`, `revision`, `drifted` | Variable name |
 | `opsbox_ssh_key` | One resource per opsbox instance | `public_key`, `fingerprint`, `id` | `ssh-key` |
 
-Files can be up to 1 MiB. Use `filebase64()` with `content_base64_wo` for
-binary files. Environment overrides take effect when a new shell or provider
+Use `filebase64()` with `content_base64_wo` for binary files. For a planned
+upload with known contents, Terraform checks the byte size against the limit
+reported by the target opsbox. Opsbox enforces its active limit when the
+file is uploaded, including when the contents are first available at apply
+or the server predates the limits endpoint. Set the limit on opsbox with
+`manager.max_file_size_bytes` or `OPSBOX_MAX_FILE_SIZE_BYTES`.
+If an oversized pending upload blocks Terraform's refresh before destroy,
+remove the file resource from the configuration and retry the destroy plan.
+
+Environment overrides take effect when a new shell or provider
 starts. Opsbox automatically hides credential-like names, and a hidden value
 stays hidden until its environment variable is removed.
 

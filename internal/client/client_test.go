@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -116,14 +117,56 @@ func TestInvalidConfigurationAndInputs(t *testing.T) {
 			t.Errorf("invalid path accepted: %q", name)
 		}
 	}
-	if _, err := c.PutFile(t.Context(), "test", make([]byte, MaxFileSize+1)); err == nil {
-		t.Error("oversized file accepted")
-	}
 	if _, err := c.PutEnvironment(t.Context(), "BAD-NAME", "value", false); err == nil {
 		t.Error("invalid environment name accepted")
 	}
 	if _, err := c.PutEnvironment(t.Context(), "NAME", "multiple\nlines", false); err == nil {
 		t.Error("multiline environment value accepted")
+	}
+}
+
+func TestFileSizeLimit(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		status int
+		body   string
+		want   int64
+		err    string
+	}{
+		{name: "configured", status: 200, body: `{"max_file_size_bytes":2097152}`, want: 2097152},
+		{name: "older server", status: 404, body: `{"error":"Not found."}`},
+		{name: "unauthorized", status: 401, err: "HTTP 401"},
+		{name: "invalid", status: 200, body: `{"max_file_size_bytes":0}`, err: "invalid file size limit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/proxy/api/v1/limits" ||
+					r.Header.Get("Authorization") != "Bearer "+fixtureToken {
+					t.Error("unexpected limits request")
+				}
+				w.WriteHeader(test.status)
+				fmt.Fprint(w, test.body)
+			})
+			got, err := c.FileSizeLimit(t.Context())
+			if test.err != "" {
+				if err == nil || !strings.Contains(err.Error(), test.err) {
+					t.Fatalf("expected %q, got %v", test.err, err)
+				}
+			} else if err != nil || got != test.want {
+				t.Fatalf("limit = %d, err = %v, want %d", got, err, test.want)
+			}
+		})
+	}
+}
+
+func TestFileUploadReportsServerSizeRejection(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		fmt.Fprint(w, "payload should not be echoed")
+	})
+	_, err := c.PutFile(t.Context(), "test", []byte("payload"))
+	if err == nil || !strings.Contains(err.Error(), "7-byte file (HTTP 413)") || strings.Contains(err.Error(), "payload") {
+		t.Fatalf("expected a redacted size diagnostic, got %v", err)
 	}
 }
 
