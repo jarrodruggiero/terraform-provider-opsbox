@@ -1,0 +1,108 @@
+# The checks and the tests, on every push to main and every pull request, and
+# each week the real-manager tests against opsbox's newest main.
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    # The provider copies opsbox's rules. This run finds a rule that opsbox
+    # changed before someone's apply does.
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+# A newer push to the same branch or pull request cancels the run before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The opsbox commit that pushes and pull requests test against. Move it on
+  # when the provider follows a change in opsbox.
+  OPSBOX_REF: 89e3daacde1b231156c68275c95cee0f46a68716
+
+jobs:
+  check:
+    name: Format and vet
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      - run: make check
+
+  test:
+    name: Tests on Terraform ${{ matrix.terraform }}
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # 1.11 is the first Terraform with write-only arguments, which every
+        # resource here takes, and the last is the newest.
+        terraform:
+          - 1.11.4
+          - 1.17.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ matrix.terraform }}
+          terraform_wrapper: false
+      # The tests run this Terraform, and no other they might find or fetch.
+      - run: echo "TF_ACC_TERRAFORM_PATH=$(command -v terraform)" >> "$GITHUB_ENV"
+      # The race detector needs cgo, which the runner has. The runner also has
+      # the memory to build in parallel, which the Makefile's default limits.
+      - run: make test GOFLAGS= TESTFLAGS=-race
+
+  manager:
+    name: Tests against a real opsbox manager
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: provider
+          persist-credentials: false
+      # opsbox is public, so this needs no token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jarrodruggiero/opsbox
+          ref: ${{ github.event_name == 'schedule' && 'main' || env.OPSBOX_REF }}
+          path: opsbox
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: provider/go.mod
+          cache-dependency-path: provider/go.sum
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.2
+          terraform_wrapper: false
+      # As opsbox's own CI does: its pinned, hashed requirements in a venv.
+      - name: Install opsbox's test requirements
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --require-hashes -r opsbox/requirements-dev.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: make test-manager OPSBOX_SOURCE=../opsbox GOFLAGS=
+        working-directory: provider

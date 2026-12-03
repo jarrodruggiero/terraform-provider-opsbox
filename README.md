@@ -103,16 +103,32 @@ remove the resource. The provider never deletes a key it does not manage.
 
 ## Local development
 
-The Go version is pinned in `mise.toml`. With Go and Terraform on PATH, run
-`make test` for the Go tests and Terraform lifecycle tests. Set
-`TF_ACC_TERRAFORM_PATH` to use a specific local Terraform executable. The tests
-run against disposable local HTTP fixtures.
+The Go version is pinned in `mise.toml`. With Go and Terraform 1.11 or later on
+PATH, run `make check` for gofmt, `go vet` and `terraform fmt`, and `make test`
+for the Go tests and Terraform lifecycle tests. Set `TF_ACC_TERRAFORM_PATH` to
+use a specific local Terraform executable. The tests run against disposable
+local HTTP fixtures. Builds and test files go in `.tmp` in the repository
+rather than `/tmp`, which some hosts mount noexec.
 
 Run `make test-manager OPSBOX_SOURCE=/path/to/opsbox` to exercise the example
 and all four file paths against that checkout's real provisioning API. The test
 requires Python with the opsbox development requirements, Go and Terraform on
 PATH, and `ssh-keygen`. It starts a loopback manager with a temporary home and
-Terraform state.
+Terraform state. It also checks that the rules and messages the provider copies
+from opsbox still match it.
+
+CI runs `make check`, `make test` on Terraform 1.11 and the newest release, and
+`make test-manager` against the opsbox commit pinned in
+`.github/workflows/test.yml`. A weekly run tests against opsbox's main instead,
+to catch a rule that opsbox changed.
+
+## Releasing
+
+Record the changes in `CHANGELOG.md`, then push a `v*` tag, such as `v0.2.0`, from
+main. The release workflow checks that the private registry will take the
+version, builds and signs the zips with GoReleaser, publishes them as a GitHub
+release, and uploads them to the registry with `cmd/tfc-upload`. It needs the
+repository secrets `TFC_PROVIDER_TOKEN`, `GPG_PRIVATE_KEY` and `PASSPHRASE`.
 
 Use `go build -o terraform-provider-opsbox .` to build the provider. To try the
 binary with Terraform before publishing, create a temporary Terraform CLI

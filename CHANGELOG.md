@@ -1,0 +1,35 @@
+# Changelog
+
+## 0.2.0 (unreleased)
+
+Breaking changes, to match the opsbox provisioning API:
+
+- A remote endpoint needs HTTPS through a proxy that opsbox trusts. Plain HTTP
+  works only on loopback, with `allow_insecure_http`.
+- The API token must be 43 to 256 characters before optional padding, not all
+  the same character.
+- `opsbox_file` manages only `.kube/config`, `.talos/config`,
+  `.terraform.d/credentials.tfrc.json` and `.config/local-llm/key`, and refuses
+  empty contents. Remove a resource for any other path from the configuration:
+  the next plan drops it from state with a warning, and the file stays on the
+  box.
+- `opsbox_environment` refuses the names opsbox restricts, and checks values
+  during planning.
+- The provider reads the upload limit from `/api/v1/limits`, which older opsbox
+  builds lack.
+- `opsbox_ssh_key` no longer adopts a key the box already has. Import it with
+  the ID `ssh-key`.
+
+Other changes:
+
+- Errors say what failed: opsbox's own refusals, TLS and DNS errors, the Host
+  allowlist (HTTP 421), and a missing endpoint or token. Other response bodies
+  stay out of errors.
+- At most two uploads run at once, and a busy box is retried for up to 30
+  seconds. Large uploads get time to finish.
+- A key replaced outside Terraform is never deleted.
+- CI, Dependabot, and a release workflow that publishes to the private registry.
+
+## 0.1.0 (2026-12-02)
+
+First release, with `opsbox_file`, `opsbox_environment` and `opsbox_ssh_key`.

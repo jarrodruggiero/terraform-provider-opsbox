@@ -1,0 +1,25 @@
+# Dependabot's version updates. Its other settings belong to the repository,
+# and are kept with its configuration, not here. Each update waits a week
+# after its release, so that a release withdrawn soon after is never proposed.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      terraform-plugin:
+        patterns:
+          - github.com/hashicorp/terraform-plugin-*
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - '*'
