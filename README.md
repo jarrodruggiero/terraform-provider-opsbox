@@ -78,18 +78,20 @@ is reported as an error.
 
 Opsbox generates the SSH private key on the box, and `opsbox_ssh_key` exposes
 its public key and fingerprint. The resource creates a key only when the box
-has none, and destroying the resource deletes the key pair. To manage a key the
-box already has, import it with the ID `ssh-key`, for example with an `import`
-block. If the key is replaced outside Terraform, the provider stops managing it
-and never deletes it.
+has none, and destroying the resource deletes the key pair. If the box already
+has a key, because it was made or replaced outside Terraform or because an
+interrupted apply generated it, the plan warns and applies fail until you
+import the key with the ID `ssh-key`, for example with an `import` block, or
+remove the resource. The provider never deletes a key it does not manage.
 
 ## Upgrading from v0.1.0
 
 - Remote endpoints need HTTPS through a trusted proxy, and plain HTTP works only
   on loopback. The API token must be at least 43 characters.
-- `opsbox_file` manages only the four paths above. On refresh, the provider
-  stops managing any other path in state and leaves the file on the box. Remove
-  those resources from the configuration.
+- `opsbox_file` manages only the four paths above, so a configuration with any
+  other path fails validation. Remove those resources from the configuration.
+  The next plan drops them from state with a warning and leaves the files on
+  the box.
 - `opsbox_environment` refuses names that opsbox restricts. Remove those
   resources from the configuration, and Terraform deletes the saved overrides.
 - The provider reads the upload limit from `/api/v1/limits`, so update opsbox

@@ -8,6 +8,7 @@ import subprocess
 
 import pytest
 from opsbox.manager import api, keys
+import opsbox.manager.files as manager_files
 from opsbox.manager.files import CREDENTIAL_PATHS
 from webtest import serve_box
 
@@ -79,6 +80,30 @@ def test_mirrored_rules_match_the_manager():
     client = (ROOT / "internal/client/client.go").read_text()
     token = re.search(r"bearerToken = regexp\.MustCompile\(`\^(.*)\$`\)", client).group(1)
     assert token.encode() == api.BEARER.pattern
+
+
+def test_copied_manager_messages_match():
+    # The provider recognises these manager messages, and gives the manager's
+    # reasons, by their exact text, so rewording one in opsbox must fail here.
+    validation = (ROOT / "internal/client/validation.go").read_text()
+    assert dict(re.findall(r'^\t"([A-Z_]+)":\s+"([^"]+)",$', validation, re.M)) == keys.ENV_REFUSED
+    restricted = re.search(r'const restrictedReason = "([^"]+)"', validation).group(1)
+    assert restricted == keys.env_refusal("EDITOR")
+    client = (ROOT / "internal/client/client.go").read_text()
+    block = re.search(r"messages := \[\]string\{(.*?)\n\t\}", client, re.S).group(1)
+    messages = re.findall(r'"([^"\\]*)"', block)
+    assert len(messages) >= 13
+    messages += [
+        "The box is handling other uploads. Try again.",
+        "Provision static credentials without executable helpers.",
+        "Managed file not found.",
+        "Saved environment variable not found.",
+        "SSH key not found.",
+    ]
+    server = "".join(Path(module.__file__).read_text() for module in (api, keys, manager_files))
+    for message in messages:
+        assert f'"{message}"' in client, message
+        assert f'"{message}"' in server, message
 
 
 def test_environment_value_policy(terraform_env, tmp_path):

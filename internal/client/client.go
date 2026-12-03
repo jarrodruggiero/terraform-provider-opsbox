@@ -112,7 +112,8 @@ var managerRefusal = regexp.MustCompile(func() string {
 	}
 	patterns := []string{
 		// A failed write names only the operating system's reason, such as a full disk.
-		`The box couldn't save that file: [A-Za-z][A-Za-z ,'()-]{0,80}\.`,
+		// A slash would admit paths, so a failing disk's reason is listed whole.
+		`The box couldn't save that file: (?:[A-Za-z][A-Za-z ,'()-]{0,80}|Input/output error)\.`,
 		// A refused name, which is not secret, and the manager's reason for it.
 		`[A-Za-z_][A-Za-z0-9_]{0,127}: (?:` + strings.Join(reasons, "|") + `)`,
 	}
@@ -122,14 +123,18 @@ var managerRefusal = regexp.MustCompile(func() string {
 	return `^(?:` + strings.Join(patterns, "|") + `)$`
 }())
 
+// requestBase is the time any request gets, before its body is counted.
+var requestBase = 45 * time.Second
+
 // requestTimeout gives a request 45 seconds plus one more for each 256 KiB it
 // sends, so the largest upload the manager accepts (64 MiB) has over five minutes.
 func requestTimeout(size int) time.Duration {
-	return 45*time.Second + time.Duration(size>>18)*time.Second
+	return requestBase + time.Duration(size>>18)*time.Second
 }
 
-// proxyCredentials matches the user information in a URL, such as a proxy's password.
-var proxyCredentials = regexp.MustCompile(`://[^/?#@\s"]*@`)
+// proxyCredentials matches the user information in a URL, such as a proxy's
+// password, up to the last @ before the host, as net/url splits it.
+var proxyCredentials = regexp.MustCompile(`://[^/?#\s"]*@`)
 
 // connectionFailure says why a request got no response. Go's transport errors never
 // include request headers or bodies, and the request URL, which New keeps free of

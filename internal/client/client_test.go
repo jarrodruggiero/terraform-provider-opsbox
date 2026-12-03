@@ -353,6 +353,11 @@ func TestConnectionFailureHidesProxyCredentials(t *testing.T) {
 			t.Errorf("connectionFailure[%d] lost proxy address: %q", i, got)
 		}
 	}
+	// net/url splits user information at the last @, so a password may hold one.
+	got := connectionFailure(errors.New("proxyconnect tcp: dial http://user:fixture-proxy@secret@proxy.example.invalid:3128: connection refused"))
+	if strings.Contains(got, "fixture-proxy") || strings.Contains(got, "secret@") || !strings.Contains(got, "proxy.example.invalid:3128") {
+		t.Errorf("a password holding @ leaked, or the address was lost: %q", got)
+	}
 }
 
 func TestManagerRefusalsAreShownAndOtherBodiesAreNot(t *testing.T) {
@@ -365,6 +370,7 @@ func TestManagerRefusalsAreShownAndOtherBodiesAreNot(t *testing.T) {
 	}{
 		{"symbolic link", 400, `{"error":"That path goes through a symbolic link, so the file could land anywhere."}`, "HTTP 400: That path goes through a symbolic link, so the file could land anywhere.", ""},
 		{"full disk", 400, `{"error":"The box couldn't save that file: No space left on device."}`, "HTTP 400: The box couldn't save that file: No space left on device.", ""},
+		{"failing disk", 400, `{"error":"The box couldn't save that file: Input/output error."}`, "HTTP 400: The box couldn't save that file: Input/output error.", ""},
 		{"restricted name", 400, `{"error":"TZ: Set it in the container's environment or config.yaml if the box needs it."}`, "HTTP 400: TZ: Set it in the container's environment or config.yaml if the box needs it.", ""},
 		{"reserved name", 400, `{"error":"DISABLE_GROWTHBOOK: It turns Remote Control off."}`, "HTTP 400: DISABLE_GROWTHBOOK: It turns Remote Control off.", ""},
 		{"conflict", 409, `{"error":"The existing SSH key's public half couldn't be derived."}`, "HTTP 409: The existing SSH key's public half couldn't be derived.", ""},
@@ -522,5 +528,59 @@ func TestRequestTimeoutGrowsWithTheUpload(t *testing.T) {
 	}
 	if got := requestTimeout(64 << 20); got != 301*time.Second {
 		t.Errorf("requestTimeout(64<<20) = %v, want %v", got, 301*time.Second)
+	}
+}
+
+func TestRequestDeadlineFollowsTheBodySize(t *testing.T) {
+	old := requestBase
+	requestBase = 100 * time.Millisecond
+	t.Cleanup(func() { requestBase = old })
+	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		time.Sleep(300 * time.Millisecond)
+		fmt.Fprint(w, `{"path":".talos/config","revision":"r","size":1048576}`)
+	})
+	// A fixed client timeout would cut off large uploads; each request sets its own.
+	if c.http.Timeout != 0 {
+		t.Errorf("the client has a fixed timeout of %v", c.http.Timeout)
+	}
+	if _, err := c.SSHKey(t.Context()); err == nil || !strings.Contains(err.Error(), "did not answer the GET request within") {
+		t.Fatalf("a slow answer to a request without a body should time out, got %v", err)
+	}
+	// 1 MiB adds four seconds, so the same slow answer arrives in time.
+	if _, err := c.PutFile(t.Context(), ".talos/config", make([]byte, 1<<20)); err != nil {
+		t.Fatalf("a 1 MiB upload should have time for the answer, got %v", err)
+	}
+}
+
+func TestUploadWaitingForASlotCanBeCancelled(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		<-release
+		fmt.Fprint(w, `{"path":".talos/config","revision":"r","size":4}`)
+	})
+	// Free the slots after 500 ms, well after the third upload should have given up.
+	time.AfterFunc(500*time.Millisecond, func() { close(release) })
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.PutFile(t.Context(), ".talos/config", []byte("data"))
+		}()
+	}
+	for deadline := time.Now().Add(2 * time.Second); calls.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.PutFile(ctx, ".talos/config", []byte("data"))
+	elapsed := time.Since(start)
+	wg.Wait()
+	if !errors.Is(err, context.DeadlineExceeded) || elapsed > 400*time.Millisecond || calls.Load() != 2 {
+		t.Fatalf("a third upload should stop waiting for a slot when cancelled: %v after %v, %d calls", err, elapsed, calls.Load())
 	}
 }

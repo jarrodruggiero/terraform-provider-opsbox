@@ -24,7 +24,17 @@ type sshKeyResource struct {
 var (
 	_ resource.ResourceWithConfigure   = (*sshKeyResource)(nil)
 	_ resource.ResourceWithImportState = (*sshKeyResource)(nil)
+	_ resource.ResourceWithModifyPlan  = (*sshKeyResource)(nil)
 )
+
+// existingKeyAdvice says what to do when the box already has a key: it was made
+// outside Terraform or replaced there, or an earlier apply was interrupted after
+// the box generated it.
+func existingKeyAdvice(fingerprint string) string {
+	return fmt.Sprintf("Terraform generates the key and won't adopt one, because destroying the resource deletes it. "+
+		"Applies fail until you import the existing key (%s) with the ID %q, or remove the resource or the key. "+
+		"Import it too if an earlier apply was interrupted after the box generated it.", fingerprint, sshKeyID)
+}
 
 type sshKeyModel struct {
 	ID          types.String `tfsdk:"id"`
@@ -41,7 +51,8 @@ func (r *sshKeyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Generates the box's SSH key on opsbox and manages it. Destroying the resource deletes the key pair. " +
-			"To manage a key the box already has, import it with the ID `ssh-key`. A key replaced outside Terraform is left alone. Use a single resource per box.",
+			"If the box already has a key, the plan warns and applies fail until you import it with the ID `ssh-key`. " +
+			"A key replaced outside Terraform is never deleted. Use a single resource per box.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -65,10 +76,7 @@ func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 func (r *sshKeyResource) Create(ctx context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
 	existing, err := r.client.SSHKey(ctx)
 	if err == nil {
-		resp.Diagnostics.AddError("opsbox already has an SSH key",
-			fmt.Sprintf("Terraform generates the key and won't adopt one, because destroying the resource deletes it. "+
-				"To manage the existing key (%s), import it with the ID %q. Otherwise remove it in the signed-in manager first.",
-				existing.Fingerprint, sshKeyID))
+		resp.Diagnostics.AddError("opsbox already has an SSH key", existingKeyAdvice(existing.Fingerprint))
 		return
 	}
 	if !errors.Is(err, client.ErrNotFound) {
@@ -76,6 +84,17 @@ func (r *sshKeyResource) Create(ctx context.Context, _ resource.CreateRequest, r
 		return
 	}
 	r.ensure(ctx, &resp.State, &resp.Diagnostics)
+}
+
+// ModifyPlan warns at plan time when a create will meet an existing key. Only a
+// warning: an error would also stop the plan Terraform runs before a destroy.
+func (r *sshKeyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if !req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || r.client == nil {
+		return
+	}
+	if existing, err := r.client.SSHKey(ctx); err == nil {
+		resp.Diagnostics.AddWarning("opsbox already has an SSH key", existingKeyAdvice(existing.Fingerprint))
+	}
 }
 
 func (r *sshKeyResource) Update(ctx context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
@@ -110,7 +129,8 @@ func (r *sshKeyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if !model.Fingerprint.IsNull() && model.Fingerprint.ValueString() != result.Fingerprint {
 		resp.Diagnostics.AddWarning("opsbox SSH key replaced outside Terraform",
 			fmt.Sprintf("The box's key changed from %s to %s. Terraform stopped managing it and won't delete it. "+
-				"Import it with the ID %q to manage it again.", model.Fingerprint.ValueString(), result.Fingerprint, sshKeyID))
+				"While the resource stays in the configuration, applies fail until you import the key with the ID %q.",
+				model.Fingerprint.ValueString(), result.Fingerprint, sshKeyID))
 		resp.State.RemoveResource(ctx)
 		return
 	}

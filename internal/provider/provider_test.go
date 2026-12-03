@@ -563,7 +563,9 @@ resource "opsbox_environment" "fixture" {
 	}}))
 }
 
-func TestEnvironmentHiddenStaysHidden(t *testing.T) {
+// The fake keeps a hidden value hidden, as opsbox does. This checks the
+// provider's side: hidden = false beside effective_hidden = true is not drift.
+func TestEnvironmentHiddenDoesNotDrift(t *testing.T) {
 	const address = "opsbox_environment.fixture"
 	box := startTestBox(t)
 	config := func(name, hidden string) string {
@@ -663,6 +665,37 @@ func TestSSHKeyIsNeverAdopted(t *testing.T) {
 			},
 		},
 	})
+}
+
+func TestSSHKeyPlanWarnsAboutAnExistingKey(t *testing.T) {
+	box := startTestBox(t)
+	c := boxClient(t, box)
+	r := &sshKeyResource{apiResource: apiResource{client: c}}
+	var schema fwresource.SchemaResponse
+	r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+	objectType := schema.Schema.Type().TerraformType(t.Context())
+	// A create: no prior state, and a plan whose values are all still unknown.
+	plan := tfsdk.Plan{Schema: schema.Schema, Raw: tftypes.NewValue(objectType, nil)}
+	if diags := plan.Set(t.Context(), &sshKeyModel{ID: types.StringUnknown(), PublicKey: types.StringUnknown(), Fingerprint: types.StringUnknown()}); diags.HasError() {
+		t.Fatalf("could not build the plan: %v", diags)
+	}
+	modify := func() fwresource.ModifyPlanResponse {
+		resp := fwresource.ModifyPlanResponse{Plan: plan}
+		r.ModifyPlan(t.Context(), fwresource.ModifyPlanRequest{
+			State: tfsdk.State{Schema: schema.Schema, Raw: tftypes.NewValue(objectType, nil)},
+			Plan:  plan,
+		}, &resp)
+		return resp
+	}
+	if resp := modify(); len(resp.Diagnostics) != 0 {
+		t.Fatalf("a box without a key should plan quietly, got %v", resp.Diagnostics)
+	}
+	if _, err := c.EnsureSSHKey(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if resp := modify(); resp.Diagnostics.HasError() || resp.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("a create that meets an existing key should warn once at plan, got %v", resp.Diagnostics)
+	}
 }
 
 func TestSSHKeyDeleteChecksTheFingerprint(t *testing.T) {
