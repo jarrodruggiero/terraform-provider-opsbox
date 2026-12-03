@@ -46,7 +46,9 @@ The API checks credential contents on upload.
 | `.talos/config` | Talos configuration bytes. |
 | `.config/local-llm/key` | Local LLM key bytes. |
 
-Use `filebase64()` with `content_base64_wo` for binary files. For a planned
+Use `filebase64()` with `content_base64_wo` for binary files. Empty contents
+are refused, because an unset variable is likelier than an intent to empty a
+credential file: to remove a file from the box, remove its resource. For a planned
 upload with known contents, Terraform checks the byte size against the limit
 reported by the target opsbox. Opsbox enforces its active limit on upload,
 including for contents first available during apply. Set the limit on opsbox

@@ -15,8 +15,10 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
@@ -484,6 +486,26 @@ resource "opsbox_environment" "restricted" {
 			ExpectError: regexp.MustCompile("Invalid opsbox environment override"),
 		},
 		{
+			Config: providerBlock(box) + `
+resource "opsbox_file" "empty" {
+  path            = ".kube/config"
+  content_wo      = ""
+  content_version = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Empty opsbox file"),
+		},
+		{
+			Config: providerBlock(box) + `
+resource "opsbox_file" "empty" {
+  path              = ".kube/config"
+  content_base64_wo = ""
+  content_version   = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Empty opsbox file"),
+		},
+		{
 			// Blank after trimming, which opsbox refuses: caught at plan, not mid-apply.
 			Config: providerBlock(box) + `
 resource "opsbox_environment" "blank" {
@@ -544,6 +566,47 @@ func TestFileOutsideTheFourPathsIsReleased(t *testing.T) {
 	r.Delete(t.Context(), fwresource.DeleteRequest{State: state()}, &deleted)
 	if deleted.Diagnostics.HasError() || deleted.Diagnostics.WarningsCount() != 1 {
 		t.Fatalf("Delete should leave the file with one warning, got %v", deleted.Diagnostics)
+	}
+}
+
+// terraform validate runs only the validators: no provider, no plan.
+func TestEmptyContentsFailValidation(t *testing.T) {
+	var schema fwresource.SchemaResponse
+	(&fileResource{}).Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+	for _, name := range []string{"content_wo", "content_base64_wo"} {
+		attribute := schema.Schema.Attributes[name].(interface{ StringValidators() []validator.String })
+		var resp validator.StringResponse
+		for _, v := range attribute.StringValidators() {
+			v.ValidateString(t.Context(), validator.StringRequest{Path: path.Root(name), ConfigValue: types.StringValue("")}, &resp)
+		}
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("%s: empty contents passed validation", name)
+		}
+	}
+}
+
+func TestEmptyContentsKnownOnlyAtApplyAreRefused(t *testing.T) {
+	box := startTestBox(t)
+	resource.Test(t, terraformCase(box, []resource.TestStep{{
+		// timestamp() is unknown until apply, so the first validation and plan
+		// see unknown contents. Terraform validates again in the plan it makes
+		// during apply, which is where the empty contents are refused.
+		Config: providerBlock(box) + `
+resource "terraform_data" "late" {
+  input = timestamp()
+}
+
+resource "opsbox_file" "late" {
+  path            = ".talos/config"
+  content_wo      = substr(terraform_data.late.output, 0, 0)
+  content_version = 1
+}`,
+		ExpectError: regexp.MustCompile("Empty opsbox file"),
+	}}))
+	box.mu.Lock()
+	defer box.mu.Unlock()
+	if len(box.files) != 0 {
+		t.Fatal("empty contents reached the box")
 	}
 }
 

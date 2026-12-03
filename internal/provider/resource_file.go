@@ -61,13 +61,15 @@ func (r *fileResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
-				MarkdownDescription: "Text to upload. Use exactly one of content_wo and content_base64_wo.",
+				MarkdownDescription: "Text to upload. Use exactly one of content_wo and content_base64_wo. Empty contents are refused.",
+				Validators:          []validator.String{ruleValidator{"Empty opsbox file", refuseEmptyContents}},
 			},
 			"content_base64_wo": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
 				WriteOnly:           true,
-				MarkdownDescription: "Base64-encoded bytes, such as the result of filebase64().",
+				MarkdownDescription: "Base64-encoded bytes, such as the result of filebase64(). Empty contents are refused.",
+				Validators:          []validator.String{ruleValidator{"Empty opsbox file", refuseEmptyContents}},
 			},
 			"content_version": versionAttribute("Increase this when the desired file contents change."),
 			"size": schema.Int64Attribute{
@@ -134,6 +136,20 @@ func (r *fileResource) Create(ctx context.Context, req resource.CreateRequest, r
 
 func (r *fileResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	r.apply(ctx, req.Config, req.Plan, &resp.State, &resp.Diagnostics)
+}
+
+// opsbox accepts an empty upload, but from Terraform one is far more likely an
+// unset variable than an intent, and it would empty a credential file on the
+// box. Removing the resource is how to remove the file. Terraform runs the
+// validators again in the plan it makes during apply, so this also catches
+// contents first known then.
+const emptyContents = "The contents are empty, so applying would leave an empty file on the box. To remove the file, remove the resource."
+
+func refuseEmptyContents(value string) error {
+	if value == "" {
+		return errors.New(emptyContents)
+	}
+	return nil
 }
 
 func readFileContent(ctx context.Context, config tfsdk.Config, diags *diag.Diagnostics) ([]byte, path.Path, bool) {
