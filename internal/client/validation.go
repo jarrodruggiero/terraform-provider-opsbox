@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -88,11 +89,19 @@ func ValidateEnvironmentName(name string) error {
 
 var restrictedOverride = errors.New("opsbox restricts this override. " + restrictedReason)
 
+// trimValue trims a value as the manager does with Python's str.strip(), whose
+// whitespace is Go's plus the separators U+001C to U+001F.
+func trimValue(value string) string {
+	return strings.TrimFunc(value, func(r rune) bool {
+		return unicode.IsSpace(r) || (r >= 0x1c && r <= 0x1f)
+	})
+}
+
 // ValidateEnvironmentValue mirrors the manager's value rules (opsbox.manager.keys.set_env).
 // After trimming, a value must be nonempty and at most 4096 characters, with no line
 // break or control character other than tab. The error never includes the value.
 func ValidateEnvironmentValue(value string) error {
-	value = strings.TrimSpace(value)
+	value = trimValue(value)
 	if !utf8.ValidString(value) || value == "" || utf8.RuneCountInString(value) > 4096 ||
 		strings.ContainsFunc(value, func(r rune) bool {
 			return (r < 32 && r != '\t') || r == 127 || r == 0x85 || r == 0x2028 || r == 0x2029

@@ -480,6 +480,8 @@ func TestEnvironmentValueRules(t *testing.T) {
 		"a\tb",
 		strings.Repeat("é", 4096),
 		" " + strings.Repeat("x", 4096) + " ",
+		// The manager's Python strip() also trims U+001C to U+001F.
+		"\x1cvalue\x1f",
 	}
 	for i, v := range valid {
 		if err := ValidateEnvironmentValue(v); err != nil {
@@ -496,6 +498,7 @@ func TestEnvironmentValueRules(t *testing.T) {
 		"a\u0085b",
 		"a\u2028b",
 		"a\u2029b",
+		"a\x1cb",
 		strings.Repeat("x", 4097),
 		"\xff",
 	}

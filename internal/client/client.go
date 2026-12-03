@@ -370,7 +370,7 @@ func (c *Client) PutEnvironment(ctx context.Context, name, value string, hidden 
 	body, err := json.Marshal(struct {
 		Value  string `json:"value"`
 		Hidden bool   `json:"hidden"`
-	}{strings.TrimSpace(value), hidden})
+	}{trimValue(value), hidden})
 	if err != nil {
 		return result, errors.New("could not encode the environment value")
 	}
