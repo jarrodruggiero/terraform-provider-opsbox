@@ -54,11 +54,11 @@ func (p *opsboxProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"api_token": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
-				MarkdownDescription: "Bearer token for the provisioning API. Defaults to `OPSBOX_API_TOKEN`.",
+				MarkdownDescription: "Random bearer token for the provisioning API (43 to 256 characters before optional padding). Defaults to `OPSBOX_API_TOKEN`.",
 			},
 			"allow_insecure_http": schema.BoolAttribute{
 				Optional:            true,
-				MarkdownDescription: "Allow HTTP endpoints for local development or a trusted connection. Defaults to `OPSBOX_ALLOW_INSECURE_HTTP` or false.",
+				MarkdownDescription: "Allow HTTP for localhost or a loopback IP address. Remote endpoints require HTTPS through an Opsbox-trusted proxy. Defaults to `OPSBOX_ALLOW_INSECURE_HTTP` or false.",
 			},
 		},
 	}

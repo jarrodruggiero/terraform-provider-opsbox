@@ -42,3 +42,22 @@ func observeRevision(lastApplied types.String, observed string) (types.String, t
 	}
 	return lastApplied, types.BoolValue(lastApplied.ValueString() != observed)
 }
+
+// Validate identifiers during terraform validate and plan, and again in the
+// client when an identifier first becomes known during apply.
+type identifierValidator struct {
+	description string
+	check       func(string) error
+}
+
+func (v identifierValidator) Description(context.Context) string         { return v.description }
+func (v identifierValidator) MarkdownDescription(context.Context) string { return v.description }
+
+func (v identifierValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if err := v.check(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, v.description, err.Error())
+	}
+}

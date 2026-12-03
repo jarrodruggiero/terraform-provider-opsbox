@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -48,11 +49,12 @@ func (r *fileResource) Metadata(_ context.Context, req resource.MetadataRequest,
 
 func (r *fileResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages a file under the opsbox user's home directory. The opsbox server controls the upload limit.",
+		MarkdownDescription: "Manages a provisioning API credential file. The opsbox server controls the upload limit.",
 		Attributes: map[string]schema.Attribute{
 			"path": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Home-relative path, for example `.kube/config`.",
+				MarkdownDescription: "One of `.kube/config`, `.talos/config`, `.terraform.d/credentials.tfrc.json`, or `.config/local-llm/key`.",
+				Validators:          []validator.String{identifierValidator{"Unsupported opsbox file path", client.ValidatePath}},
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"content_wo": schema.StringAttribute{
@@ -120,7 +122,7 @@ func (r *fileResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 		resp.Diagnostics.AddError("Could not read opsbox upload limit", err.Error())
 		return
 	}
-	if limit > 0 && int64(len(content)) > limit {
+	if int64(len(content)) > limit {
 		resp.Diagnostics.AddAttributeError(attr, "File exceeds the opsbox upload limit",
 			fmt.Sprintf("The file contains %d bytes and this opsbox accepts up to %d bytes per upload.", len(content), limit))
 	}

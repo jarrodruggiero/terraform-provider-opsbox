@@ -25,7 +25,7 @@ import (
 	"github.com/jarrodruggiero/terraform-provider-opsbox/internal/client"
 )
 
-const testToken = "fixture-opsbox-provider-token-0000000000"
+const testToken = "fixture-opsbox-provider-token-00000000000000000000"
 
 type savedEnv struct {
 	Value  string `json:"value"`
@@ -101,6 +101,10 @@ func (b *testBox) handle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *testBox) handleFile(w http.ResponseWriter, r *http.Request, name string) {
+	if err := client.ValidatePath(name); err != nil {
+		http.Error(w, "unsupported file", http.StatusBadRequest)
+		return
+	}
 	switch r.Method {
 	case http.MethodPut:
 		if b.maxFileSize > 0 && r.ContentLength > b.maxFileSize {
@@ -207,12 +211,12 @@ provider "opsbox" {
 }
 
 func TestFileLifecycle(t *testing.T) {
-	const address = "opsbox_file.kubeconfig"
-	const filename = ".kube/example config"
+	const address = "opsbox_file.talos"
+	const filename = ".talos/config"
 	box := startTestBox(t)
 	config := func(contents string, version int) string {
 		return providerBlock(box) + fmt.Sprintf(`
-resource "opsbox_file" "kubeconfig" {
+resource "opsbox_file" "talos" {
   path = %q
   %s
   content_version = %d
@@ -288,7 +292,7 @@ func TestFileUploadLimitUsesServerConfiguration(t *testing.T) {
 	}
 	config := providerBlock(box) + fmt.Sprintf(`
 resource "opsbox_file" "large" {
-  path              = "large"
+  path              = ".config/local-llm/key"
   content_base64_wo = filebase64(%q)
   content_version   = 1
 }
@@ -328,8 +332,9 @@ resource "opsbox_file" "large" {
 				defer box.mu.Unlock()
 				box.maxFileSize = 0
 			},
-			Config: strings.Replace(config, "content_version   = 1", "content_version   = 2", 1),
-			Check:  resource.TestCheckResourceAttr("opsbox_file.large", "content_version", "2"),
+			Config:      strings.Replace(config, "content_version   = 1", "content_version   = 2", 1),
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Could not read opsbox upload limit"),
 		},
 	}))
 }
@@ -447,6 +452,32 @@ func TestSSHKeyLifecycle(t *testing.T) {
 			},
 			Config: config,
 			Check:  check(2),
+		},
+	}))
+}
+
+func TestRejectUnsupportedConfigurationAtPlan(t *testing.T) {
+	box := startTestBox(t)
+	resource.Test(t, terraformCase(box, []resource.TestStep{
+		{
+			Config: providerBlock(box) + `
+resource "opsbox_file" "unsupported" {
+  path            = ".config/gh/hosts.yml"
+  content_wo      = "fixture"
+  content_version = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Unsupported opsbox file path"),
+		},
+		{
+			Config: providerBlock(box) + `
+resource "opsbox_environment" "restricted" {
+  name          = "EDITOR"
+  value_wo      = "vi"
+  value_version = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Invalid opsbox environment override"),
 		},
 	}))
 }

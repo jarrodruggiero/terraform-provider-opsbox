@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -22,8 +23,8 @@ const maxResponse = 64 << 10
 
 var (
 	ErrNotFound = errors.New("opsbox resource not found")
-	bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/\-]{32,256}={0,2}$`)
-	envName     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
+	bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/\-]{43,256}={0,2}$`)
+	uploadBusy  = errors.New("opsbox API PUT returned HTTP 503 (both upload slots are busy, retry the apply)")
 )
 
 type Client struct {
@@ -64,8 +65,11 @@ type statusError struct {
 
 func (e *statusError) Error() string {
 	reason := http.StatusText(e.code)
-	if e.code == http.StatusNotFound {
-		reason = "check the endpoint and that the provisioning API is enabled"
+	switch e.code {
+	case http.StatusUnauthorized:
+		reason = "check that api_token matches the token file on the box"
+	case http.StatusNotFound:
+		reason = "check the endpoint, api.token_file and, for HTTPS, api.trusted_tls_proxy and the proxy's X-Forwarded-Proto header"
 	}
 	return fmt.Sprintf("opsbox API %s returned HTTP %d (%s)", e.method, e.code, reason)
 }
@@ -77,47 +81,37 @@ func New(cfg Config) (*Client, error) {
 		(endpoint.Scheme != "https" && endpoint.Scheme != "http") {
 		return nil, errors.New("endpoint must be an HTTPS or HTTP URL without credentials, query, or fragment")
 	}
-	if endpoint.Scheme == "http" && !cfg.AllowInsecureHTTP {
-		return nil, errors.New("HTTP sends the API token unencrypted; use HTTPS or explicitly set allow_insecure_http")
+	var transport http.RoundTripper
+	if endpoint.Scheme == "http" {
+		host := endpoint.Hostname()
+		ip, _ := netip.ParseAddr(host)
+		if !ip.Unmap().IsLoopback() && !strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+			return nil, errors.New("remote opsbox endpoints require HTTPS through a trusted TLS proxy")
+		}
+		if !cfg.AllowInsecureHTTP {
+			return nil, errors.New("set allow_insecure_http to use a loopback HTTP endpoint")
+		}
+		// Keep a plaintext bearer on the loopback connection even when the
+		// process has an HTTP proxy configured.
+		transport = &http.Transport{}
 	}
 	token := strings.TrimSpace(cfg.APIToken)
-	if !bearerToken.MatchString(token) {
-		return nil, errors.New("api_token must be a valid opsbox bearer token")
+	core := strings.TrimRight(token, "=")
+	if !bearerToken.MatchString(token) || strings.Trim(core, core[:1]) == "" {
+		return nil, errors.New("api_token must contain 43 to 256 bearer-token characters before optional padding and cannot be a single repeated character")
 	}
 	return &Client{
 		endpoint:  endpoint,
 		token:     token,
 		userAgent: cfg.UserAgent,
 		http: &http.Client{
-			Timeout: 45 * time.Second,
+			Timeout:   45 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
 	}, nil
-}
-
-// ValidatePath accepts canonical, home-relative paths as identifiers.
-func ValidatePath(path string) error {
-	if !utf8.ValidString(path) || path != strings.TrimSpace(path) ||
-		utf8.RuneCountInString(path) > 255 || strings.HasPrefix(path, "~") ||
-		strings.HasPrefix(path, "$HOME/") ||
-		strings.ContainsFunc(path, func(r rune) bool { return r < 32 || r == 127 }) {
-		return errors.New("use a home-relative file path without aliases or control characters")
-	}
-	for segment := range strings.SplitSeq(path, "/") {
-		if segment == "" || segment == "." || segment == ".." || len(segment) > 255 {
-			return errors.New("use a home-relative file path with nonempty path segments")
-		}
-	}
-	return nil
-}
-
-func ValidateEnvironmentName(name string) error {
-	if !envName.MatchString(name) {
-		return errors.New("environment variable names must start with a letter or underscore and contain only letters, digits, or underscores")
-	}
-	return nil
 }
 
 // request never includes the response body, request payload, or token in an
@@ -151,12 +145,25 @@ func (c *Client) request(ctx context.Context, method, route, contentType string,
 		return nil
 	}
 	if resp.StatusCode != http.StatusOK || result == nil {
-		if resp.StatusCode == http.StatusNotFound && missing != "" {
-			var detail struct {
-				Error string `json:"error"`
-			}
-			if decode(resp.Body, &detail) == nil && detail.Error == missing {
+		var detail struct {
+			Error string `json:"error"`
+		}
+		// Match known manager errors only. Proxies can echo secrets in error bodies.
+		if decode(resp.Body, &detail) == nil {
+			switch {
+			case resp.StatusCode == http.StatusNotFound && missing != "" && detail.Error == missing:
 				return ErrNotFound
+			case resp.StatusCode == http.StatusServiceUnavailable && method == http.MethodPut &&
+				strings.HasPrefix(route, "files/") && detail.Error == "The box is handling other uploads. Try again.":
+				return uploadBusy
+			case resp.StatusCode == http.StatusBadRequest && method == http.MethodPut &&
+				detail.Error == "Provision static credentials without executable helpers.":
+				switch route {
+				case "files/.kube/config":
+					return errors.New("opsbox API PUT returned HTTP 400: supply a single kubeconfig YAML mapping with static credentials and no exec or auth-provider keys")
+				case "files/.terraform.d/credentials.tfrc.json":
+					return errors.New("opsbox API PUT returned HTTP 400: supply a Terraform credentials JSON object containing only credentials with a token string for each host")
+				}
 			}
 		}
 		return &statusError{method: method, code: resp.StatusCode}
@@ -175,16 +182,12 @@ func decode(body io.Reader, result any) error {
 	return nil
 }
 
-// FileSizeLimit returns zero when the server predates the limits endpoint.
+// FileSizeLimit reads the active upload limit from the provisioning API.
 func (c *Client) FileSizeLimit(ctx context.Context) (int64, error) {
 	var result struct {
 		MaxFileSizeBytes int64 `json:"max_file_size_bytes"`
 	}
 	err := c.request(ctx, http.MethodGet, "limits", "", nil, &result, "")
-	var status *statusError
-	if errors.As(err, &status) && status.code == http.StatusNotFound {
-		return 0, nil
-	}
 	if err != nil {
 		return 0, err
 	}
@@ -208,7 +211,19 @@ func (c *Client) PutFile(ctx context.Context, path string, content []byte) (File
 	if err := ValidatePath(path); err != nil {
 		return result, err
 	}
-	err := c.request(ctx, http.MethodPut, "files/"+path, "application/octet-stream", content, &result, "")
+	var err error
+	const maxAttempts = 5
+	for attempt := range maxAttempts {
+		err = c.request(ctx, http.MethodPut, "files/"+path, "application/octet-stream", content, &result, "")
+		if !errors.Is(err, uploadBusy) || attempt == maxAttempts-1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return result, ctx.Err()
+		case <-time.After((250 * time.Millisecond) << attempt):
+		}
+	}
 	var status *statusError
 	if errors.As(err, &status) && status.code == http.StatusRequestEntityTooLarge {
 		return result, fmt.Errorf("opsbox or its proxy rejected the %d-byte file (HTTP 413); check the configured upload limit", len(content))
@@ -238,7 +253,7 @@ func (c *Client) DeleteFile(ctx context.Context, path string) error {
 
 func (c *Client) Environment(ctx context.Context, name string) (Environment, error) {
 	var result Environment
-	if err := ValidateEnvironmentName(name); err != nil {
+	if err := validateEnvironmentIdentifier(name); err != nil {
 		return result, err
 	}
 	err := c.request(ctx, http.MethodGet, "environment/"+name, "", nil, &result, "Saved environment variable not found.")
@@ -276,7 +291,7 @@ func environmentResult(result Environment, name string, err error) error {
 }
 
 func (c *Client) DeleteEnvironment(ctx context.Context, name string) error {
-	if err := ValidateEnvironmentName(name); err != nil {
+	if err := validateEnvironmentIdentifier(name); err != nil {
 		return err
 	}
 	return c.request(ctx, http.MethodDelete, "environment/"+name, "", nil, nil, "")
