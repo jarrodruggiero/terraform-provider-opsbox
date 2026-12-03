@@ -16,7 +16,11 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/terraform"
@@ -479,5 +483,219 @@ resource "opsbox_environment" "restricted" {
 			PlanOnly:    true,
 			ExpectError: regexp.MustCompile("Invalid opsbox environment override"),
 		},
+		{
+			// Blank after trimming, which opsbox refuses: caught at plan, not mid-apply.
+			Config: providerBlock(box) + `
+resource "opsbox_environment" "blank" {
+  name          = "TZ"
+  value_wo      = "   "
+  value_version = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Invalid opsbox environment value"),
+		},
 	}))
+}
+
+// boxClient talks to the fake box directly, to set it up the way another client would.
+func boxClient(t *testing.T, b *testBox) *client.Client {
+	t.Helper()
+	c, err := client.New(client.Config{Endpoint: b.URL, APIToken: testToken, AllowInsecureHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// stateFor builds the state Terraform would hand a resource, for calling its
+// methods directly.
+func stateFor(t *testing.T, r fwresource.Resource, model any) tfsdk.State {
+	t.Helper()
+	var schema fwresource.SchemaResponse
+	r.Schema(t.Context(), fwresource.SchemaRequest{}, &schema)
+	state := tfsdk.State{Schema: schema.Schema, Raw: tftypes.NewValue(schema.Schema.Type().TerraformType(t.Context()), nil)}
+	if diags := state.Set(t.Context(), model); diags.HasError() {
+		t.Fatalf("could not build state: %v", diags)
+	}
+	return state
+}
+
+func TestFileOutsideTheFourPathsIsReleased(t *testing.T) {
+	// State that provider v0.1.0 could have written, for a path the API no longer provisions.
+	state := func() tfsdk.State {
+		return stateFor(t, &fileResource{}, &fileModel{
+			Path:           types.StringValue(".config/gh/hosts.yml"),
+			Content:        types.StringNull(),
+			ContentBase64:  types.StringNull(),
+			ContentVersion: types.Int64Value(1),
+			Size:           types.Int64Value(4),
+			Revision:       types.StringValue("fixture-revision"),
+			Drifted:        types.BoolValue(false),
+		})
+	}
+	// No client: reaching the API at all would fail these checks.
+	r := &fileResource{}
+	read := fwresource.ReadResponse{State: state()}
+	r.Read(t.Context(), fwresource.ReadRequest{State: state()}, &read)
+	if read.Diagnostics.HasError() || read.Diagnostics.WarningsCount() != 1 || !read.State.Raw.IsNull() {
+		t.Fatalf("Read should drop the file from state with one warning, got %v", read.Diagnostics)
+	}
+	var deleted fwresource.DeleteResponse
+	r.Delete(t.Context(), fwresource.DeleteRequest{State: state()}, &deleted)
+	if deleted.Diagnostics.HasError() || deleted.Diagnostics.WarningsCount() != 1 {
+		t.Fatalf("Delete should leave the file with one warning, got %v", deleted.Diagnostics)
+	}
+}
+
+func TestMissingEndpointAndTokenAreNamed(t *testing.T) {
+	t.Setenv("OPSBOX_ENDPOINT", "")
+	t.Setenv("OPSBOX_API_TOKEN", "")
+	box := startTestBox(t)
+	resource.Test(t, terraformCase(box, []resource.TestStep{{
+		Config: `
+resource "opsbox_environment" "fixture" {
+  name          = "TZ"
+  value_wo      = "UTC"
+  value_version = 1
+}`,
+		PlanOnly:    true,
+		ExpectError: regexp.MustCompile(`(?s)Missing opsbox endpoint.*OPSBOX_ENDPOINT.*Missing opsbox API token.*OPSBOX_API_TOKEN`),
+	}}))
+}
+
+func TestEnvironmentHiddenStaysHidden(t *testing.T) {
+	const address = "opsbox_environment.fixture"
+	box := startTestBox(t)
+	config := func(name, hidden string) string {
+		return providerBlock(box) + fmt.Sprintf(`
+resource "opsbox_environment" "fixture" {
+  name          = %q
+  value_wo      = "fixture-value"
+  value_version = 1
+  %s
+}
+`, name, hidden)
+	}
+	visibility := func(hidden, effective string) resource.TestCheckFunc {
+		return resource.ComposeTestCheckFunc(
+			resource.TestCheckResourceAttr(address, "hidden", hidden),
+			resource.TestCheckResourceAttr(address, "effective_hidden", effective),
+			resource.TestCheckResourceAttr(address, "drifted", "false"),
+		)
+	}
+	emptyPlan := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
+	resource.Test(t, terraformCase(box, []resource.TestStep{
+		// The fake hides names containing TOKEN, as opsbox hides credential-like
+		// names, so the default hidden = false is not drift.
+		{Config: config("FIXTURE_TOKEN", ""), Check: visibility("false", "true")},
+		{Config: config("FIXTURE_TOKEN", ""), ConfigPlanChecks: emptyPlan},
+		// Once hidden, a value stays hidden after hidden is set back to false.
+		{Config: config("FIXTURE_VALUE", "hidden = true"), Check: visibility("true", "true")},
+		{Config: config("FIXTURE_VALUE", "hidden = false"), Check: visibility("false", "true")},
+		{Config: config("FIXTURE_VALUE", "hidden = false"), ConfigPlanChecks: emptyPlan},
+	}))
+}
+
+func TestSSHKeyIsNeverAdopted(t *testing.T) {
+	const address = "opsbox_ssh_key.fixture"
+	box := startTestBox(t)
+	config := providerBlock(box) + `resource "opsbox_ssh_key" "fixture" {}`
+	var replaced string
+	resource.Test(t, resource.TestCase{
+		IsUnitTest: true,
+		ProtoV6ProviderFactories: map[string]func() (tfprotov6.ProviderServer, error){
+			"opsbox": providerserver.NewProtocol6WithError(New("test")()),
+		},
+		// The key that replaced Terraform's must survive the destroy.
+		CheckDestroy: func(*terraform.State) error {
+			box.mu.Lock()
+			defer box.mu.Unlock()
+			if replaced == "" || box.key.Fingerprint != replaced {
+				return fmt.Errorf("destroy removed a key that Terraform did not manage")
+			}
+			return nil
+		},
+		Steps: []resource.TestStep{
+			{
+				// A key made outside Terraform, as the manager page would.
+				PreConfig: func() {
+					if _, err := boxClient(t, box).EnsureSSHKey(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Config:      config,
+				ExpectError: regexp.MustCompile("opsbox already has an SSH key"),
+			},
+			{
+				Config:             config,
+				ResourceName:       address,
+				ImportState:        true,
+				ImportStateId:      "ssh-key",
+				ImportStatePersist: true,
+			},
+			{
+				Config:           config,
+				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}},
+				Check: func(state *terraform.State) error {
+					item := state.RootModule().Resources[address]
+					box.mu.Lock()
+					defer box.mu.Unlock()
+					if item == nil || box.generations != 1 || item.Primary.Attributes["fingerprint"] != box.key.Fingerprint {
+						return fmt.Errorf("the import did not manage the existing key")
+					}
+					return nil
+				},
+			},
+			{
+				// Replaced outside Terraform: refresh lets it go, and create refuses it.
+				PreConfig: func() {
+					box.mu.Lock()
+					box.key = client.SSHKey{}
+					box.mu.Unlock()
+					key, err := boxClient(t, box).EnsureSSHKey(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					replaced = key.Fingerprint
+				},
+				Config:      config,
+				ExpectError: regexp.MustCompile("opsbox already has an SSH key"),
+			},
+		},
+	})
+}
+
+func TestSSHKeyDeleteChecksTheFingerprint(t *testing.T) {
+	box := startTestBox(t)
+	c := boxClient(t, box)
+	key, err := c.EnsureSSHKey(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &sshKeyResource{apiResource: apiResource{client: c}}
+	stateWith := func(fingerprint string) tfsdk.State {
+		return stateFor(t, &sshKeyResource{}, &sshKeyModel{
+			ID:          types.StringValue("ssh-key"),
+			PublicKey:   types.StringValue(key.PublicKey),
+			Fingerprint: types.StringValue(fingerprint),
+		})
+	}
+	current := func() string {
+		box.mu.Lock()
+		defer box.mu.Unlock()
+		return box.key.Fingerprint
+	}
+
+	// A destroy with -refresh=false reaches Delete with a stale fingerprint.
+	var stale fwresource.DeleteResponse
+	r.Delete(t.Context(), fwresource.DeleteRequest{State: stateWith("SHA256:fixture-other-key")}, &stale)
+	if stale.Diagnostics.HasError() || stale.Diagnostics.WarningsCount() != 1 || current() != key.Fingerprint {
+		t.Fatalf("Delete removed a key it did not manage: %v", stale.Diagnostics)
+	}
+
+	var managed fwresource.DeleteResponse
+	r.Delete(t.Context(), fwresource.DeleteRequest{State: stateWith(key.Fingerprint)}, &managed)
+	if len(managed.Diagnostics) != 0 || current() != "" {
+		t.Fatalf("Delete kept the key it managed: %v", managed.Diagnostics)
+	}
 }

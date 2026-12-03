@@ -2,11 +2,13 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import subprocess
 
 import pytest
-from opsbox.manager import keys
+from opsbox.manager import api, keys
+from opsbox.manager.files import CREDENTIAL_PATHS
 from webtest import serve_box
 
 
@@ -68,6 +70,41 @@ def test_environment_policy(terraform_env, tmp_path):
     assert {d["address"] for d in errors} == {f"opsbox_environment.{n}" for n in names if keys.env_refusal(n)}
 
 
+def test_mirrored_rules_match_the_manager():
+    # The provider copies these rules from the manager, so a change on either
+    # side must fail here rather than at someone's apply.
+    validation = (ROOT / "internal/client/validation.go").read_text()
+    block = re.search(r"var credentialPaths = \[\]string\{(.*?)\}", validation, re.S).group(1)
+    assert set(re.findall(r'"([^"]+)"', block)) == set(CREDENTIAL_PATHS)
+    client = (ROOT / "internal/client/client.go").read_text()
+    token = re.search(r"bearerToken = regexp\.MustCompile\(`\^(.*)\$`\)", client).group(1)
+    assert token.encode() == api.BEARER.pattern
+
+
+def test_environment_value_policy(terraform_env, tmp_path):
+    # Plan-time value checks must refuse exactly what the manager's set_env refuses.
+    values = [
+        "x", "  padded  ", "a\tb", "", "   ", "a\nb", "a\rb", "a\x00b", "a\x7fb", "a\x85b",
+        "a b", "a b", "\x1cvalue\x1f", "a\x1cb", " value　",
+        "x" * 4096, "x" * 4097, " " + "x" * 4096 + " ", "é" * 4096,
+    ]
+
+    def refused(value):
+        value = value.strip()
+        return not value or bool(keys.UNSAFE_IN_VALUE.search(value)) or len(value) > keys.MAX_ENV_VALUE
+
+    resources = {f"v{i}": {"name": "TZ", "value_wo": value, "value_version": 1} for i, value in enumerate(values)}
+    (tmp_path / "values.tf.json").write_text(json.dumps({
+        "terraform": {"required_providers": {"opsbox": {"source": "app.terraform.io/jarrodruggiero/opsbox"}}},
+        "resource": {"opsbox_environment": resources},
+    }))
+    result = subprocess.run(["terraform", "validate", "-json"], cwd=tmp_path, env=terraform_env,
+                            capture_output=True, text=True, timeout=60)
+    errors = [d for d in json.loads(result.stdout)["diagnostics"] if d["severity"] == "error"]
+    assert all(d["summary"] == "Invalid opsbox environment value" for d in errors), errors
+    assert {d["address"] for d in errors} == {f"opsbox_environment.v{i}" for i, v in enumerate(values) if refused(v)}
+
+
 def test_provisioning_lifecycle(terraform_env, manager, tmp_path):
     box, token = manager
     work = tmp_path / "terraform"
@@ -108,8 +145,12 @@ def test_provisioning_lifecycle(terraform_env, manager, tmp_path):
     terraform("plan", "-detailed-exitcode")
     for path, data in {**files, ".kube/config": kubeconfig}.items():
         assert (box.home / path).read_text() == data
+    saved = box.home / ".config/opsbox/env"
+    assert "TZ=Australia/Melbourne" in saved.read_text().splitlines()
+    # Write-only values stay out of state, in raw or JSON-escaped form.
     state = (work / "terraform.tfstate").read_text()
-    assert files[".config/local-llm/key"] not in state and token not in state
+    for secret in [*files.values(), kubeconfig, "Australia/Melbourne", token]:
+        assert secret not in state and json.dumps(secret)[1:-1] not in state
     assert (box.home / ".ssh/id_ed25519.pub").is_file()
 
     (box.home / ".kube/config").write_text("kind: Changed\n")
@@ -131,3 +172,4 @@ def test_provisioning_lifecycle(terraform_env, manager, tmp_path):
     terraform("destroy", "-auto-approve")
     for path in [*files, ".kube/config", ".ssh/id_ed25519", ".ssh/id_ed25519.pub"]:
         assert not (box.home / path).exists()
+    assert not any(line.startswith("TZ=") for line in saved.read_text().splitlines())
