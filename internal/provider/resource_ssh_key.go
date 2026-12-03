@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -39,7 +40,8 @@ func (r *sshKeyResource) Metadata(_ context.Context, req resource.MetadataReques
 
 func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages the box's SSH key. A new key is generated on opsbox if needed. Use a single resource per box.",
+		MarkdownDescription: "Generates the box's SSH key on opsbox and manages it. Destroying the resource deletes the key pair. " +
+			"To manage a key the box already has, import it with the ID `ssh-key`. A key replaced outside Terraform is left alone. Use a single resource per box.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -57,7 +59,22 @@ func (r *sshKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 	}
 }
 
+// Create generates a key and never adopts one: destroying the resource deletes the
+// key, and a private key made outside Terraform may be trusted elsewhere and can't
+// be recovered. Import is how Terraform takes on an existing key.
 func (r *sshKeyResource) Create(ctx context.Context, _ resource.CreateRequest, resp *resource.CreateResponse) {
+	existing, err := r.client.SSHKey(ctx)
+	if err == nil {
+		resp.Diagnostics.AddError("opsbox already has an SSH key",
+			fmt.Sprintf("Terraform generates the key and won't adopt one, because destroying the resource deletes it. "+
+				"To manage the existing key (%s), import it with the ID %q. Otherwise remove it in the signed-in manager first.",
+				existing.Fingerprint, sshKeyID))
+		return
+	}
+	if !errors.Is(err, client.ErrNotFound) {
+		resp.Diagnostics.AddError("Could not read opsbox SSH key", err.Error())
+		return
+	}
 	r.ensure(ctx, &resp.State, &resp.Diagnostics)
 }
 
@@ -74,7 +91,12 @@ func (r *sshKeyResource) ensure(ctx context.Context, state *tfsdk.State, diags *
 	diags.Append(state.Set(ctx, sshState(result))...)
 }
 
-func (r *sshKeyResource) Read(ctx context.Context, _ resource.ReadRequest, resp *resource.ReadResponse) {
+func (r *sshKeyResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var model sshKeyModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
 	result, err := r.client.SSHKey(ctx)
 	if errors.Is(err, client.ErrNotFound) {
 		resp.State.RemoveResource(ctx)
@@ -84,10 +106,37 @@ func (r *sshKeyResource) Read(ctx context.Context, _ resource.ReadRequest, resp 
 		resp.Diagnostics.AddError("Could not read opsbox SSH key", err.Error())
 		return
 	}
+	// An import records only the ID, so there is nothing to compare until then.
+	if !model.Fingerprint.IsNull() && model.Fingerprint.ValueString() != result.Fingerprint {
+		resp.Diagnostics.AddWarning("opsbox SSH key replaced outside Terraform",
+			fmt.Sprintf("The box's key changed from %s to %s. Terraform stopped managing it and won't delete it. "+
+				"Import it with the ID %q to manage it again.", model.Fingerprint.ValueString(), result.Fingerprint, sshKeyID))
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, sshState(result))...)
 }
 
-func (r *sshKeyResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
+// Delete checks the fingerprint again because a destroy with -refresh=false skips Read.
+func (r *sshKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var model sshKeyModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	current, err := r.client.SSHKey(ctx)
+	if errors.Is(err, client.ErrNotFound) {
+		return
+	}
+	if err != nil {
+		resp.Diagnostics.AddError("Could not read opsbox SSH key", err.Error())
+		return
+	}
+	if current.Fingerprint != model.Fingerprint.ValueString() {
+		resp.Diagnostics.AddWarning("opsbox SSH key replaced outside Terraform",
+			fmt.Sprintf("The box's key is now %s, not the key Terraform managed, so Terraform left it on the box.", current.Fingerprint))
+		return
+	}
 	if err := r.client.DeleteSSHKey(ctx); err != nil {
 		resp.Diagnostics.AddError("Could not delete opsbox SSH key", err.Error())
 	}

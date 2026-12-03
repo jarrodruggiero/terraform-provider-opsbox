@@ -51,21 +51,22 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"name": schema.StringAttribute{
 				Required:      true,
 				Description:   "Name of the environment variable.",
-				Validators:    []validator.String{identifierValidator{"Invalid opsbox environment override", client.ValidateEnvironmentName}},
+				Validators:    []validator.String{ruleValidator{"Invalid opsbox environment override", client.ValidateEnvironmentName}},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"value_wo": schema.StringAttribute{
 				Required:            true,
 				WriteOnly:           true,
 				Sensitive:           true,
-				MarkdownDescription: "Value to send to opsbox. Leading and trailing whitespace is stripped by opsbox.",
+				MarkdownDescription: "Value to send to opsbox. Leading and trailing whitespace is stripped by opsbox. After stripping, the value must be nonempty and at most 4096 characters, with no line break or control character other than tab.",
+				Validators:          []validator.String{ruleValidator{"Invalid opsbox environment value", client.ValidateEnvironmentValue}},
 			},
 			"value_version": versionAttribute("Increase this when the desired value changes."),
 			"hidden": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
 				Default:             booldefault.StaticBool(false),
-				MarkdownDescription: "Request that the manager hide the value. Opsbox also hides credential-like names and retains that setting until deletion.",
+				MarkdownDescription: "Request that the manager hide the value. Opsbox also hides credential-like names, and a hidden value stays hidden until the saved override is deleted.",
 			},
 			"effective_hidden": schema.BoolAttribute{
 				Computed:    true,

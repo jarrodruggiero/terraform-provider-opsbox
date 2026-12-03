@@ -54,7 +54,7 @@ func (r *fileResource) Schema(_ context.Context, _ resource.SchemaRequest, resp 
 			"path": schema.StringAttribute{
 				Required:            true,
 				MarkdownDescription: "One of `.kube/config`, `.talos/config`, `.terraform.d/credentials.tfrc.json`, or `.config/local-llm/key`.",
-				Validators:          []validator.String{identifierValidator{"Unsupported opsbox file path", client.ValidatePath}},
+				Validators:          []validator.String{ruleValidator{"Unsupported opsbox file path", client.ValidatePath}},
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"content_wo": schema.StringAttribute{
@@ -189,10 +189,25 @@ func (r *fileResource) apply(ctx context.Context, config tfsdk.Config, plan tfsd
 	diags.Append(state.Set(ctx, &model)...)
 }
 
+// unmanagedPath reports a path that provider v0.1.0 could manage but the API no
+// longer provisions. Read and Delete let it go, so the workspace can still plan.
+func unmanagedPath(path string, diags *diag.Diagnostics) bool {
+	if client.ValidatePath(path) == nil {
+		return false
+	}
+	diags.AddWarning("opsbox no longer provisions this file",
+		fmt.Sprintf("Terraform stopped managing %s and left the file on the box. Manage it in the signed-in manager.", path))
+	return true
+}
+
 func (r *fileResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var model fileModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
 	if resp.Diagnostics.HasError() {
+		return
+	}
+	if unmanagedPath(model.Path.ValueString(), &resp.Diagnostics) {
+		resp.State.RemoveResource(ctx)
 		return
 	}
 	result, err := r.client.File(ctx, model.Path.ValueString())
@@ -212,7 +227,7 @@ func (r *fileResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 func (r *fileResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var model fileModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &model)...)
-	if resp.Diagnostics.HasError() {
+	if resp.Diagnostics.HasError() || unmanagedPath(model.Path.ValueString(), &resp.Diagnostics) {
 		return
 	}
 	if err := r.client.DeleteFile(ctx, model.Path.ValueString()); err != nil {

@@ -54,11 +54,11 @@ func (p *opsboxProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"api_token": schema.StringAttribute{
 				Optional:            true,
 				Sensitive:           true,
-				MarkdownDescription: "Random bearer token for the provisioning API (43 to 256 characters before optional padding). Defaults to `OPSBOX_API_TOKEN`.",
+				MarkdownDescription: "Random bearer token for the provisioning API: 43 to 256 characters before optional padding, not all the same character. Defaults to `OPSBOX_API_TOKEN`.",
 			},
 			"allow_insecure_http": schema.BoolAttribute{
 				Optional:            true,
-				MarkdownDescription: "Allow HTTP for localhost or a loopback IP address. Remote endpoints require HTTPS through an Opsbox-trusted proxy. Defaults to `OPSBOX_ALLOW_INSECURE_HTTP` or false.",
+				MarkdownDescription: "Allow HTTP for localhost or a loopback IP address. Remote endpoints require HTTPS through a proxy that opsbox trusts. Defaults to `OPSBOX_ALLOW_INSECURE_HTTP` or false.",
 			},
 		},
 	}
@@ -85,11 +85,22 @@ func (p *opsboxProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	endpoint := strings.TrimSpace(model.Endpoint.ValueString())
 	if endpoint == "" {
-		endpoint = os.Getenv("OPSBOX_ENDPOINT")
+		endpoint = strings.TrimSpace(os.Getenv("OPSBOX_ENDPOINT"))
 	}
 	token := strings.TrimSpace(model.APIToken.ValueString())
 	if token == "" {
-		token = os.Getenv("OPSBOX_API_TOKEN")
+		token = strings.TrimSpace(os.Getenv("OPSBOX_API_TOKEN"))
+	}
+	if endpoint == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("endpoint"), "Missing opsbox endpoint",
+			"Set endpoint in the provider configuration or the OPSBOX_ENDPOINT environment variable.")
+	}
+	if token == "" {
+		resp.Diagnostics.AddAttributeError(path.Root("api_token"), "Missing opsbox API token",
+			"Set api_token in the provider configuration or the OPSBOX_API_TOKEN environment variable.")
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 	allowHTTP := model.AllowInsecureHTTP.ValueBool()
 	if setting := strings.TrimSpace(os.Getenv("OPSBOX_ALLOW_INSECURE_HTTP")); model.AllowInsecureHTTP.IsNull() && setting != "" {

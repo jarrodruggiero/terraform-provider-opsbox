@@ -8,23 +8,32 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
 )
 
 const maxResponse = 64 << 10
 
+// The manager buffers at most two uploads at once, from its page and the API
+// together (opsbox files.UPLOAD_SLOTS), and answers a third with HTTP 503. The
+// client holds its own uploads to the same number, so Terraform's parallel
+// applies never turn each other away.
+const uploadSlots = 2
+
 var (
 	ErrNotFound = errors.New("opsbox resource not found")
 	bearerToken = regexp.MustCompile(`^[A-Za-z0-9._~+/\-]{43,256}={0,2}$`)
-	uploadBusy  = errors.New("opsbox API PUT returned HTTP 503 (both upload slots are busy, retry the apply)")
+	uploadBusy  = errors.New("opsbox API PUT returned HTTP 503 (the box stayed busy with other uploads; retry the apply)")
+	// busyRetryFor bounds how long PutFile keeps retrying while the manager is
+	// busy with uploads from its page.
+	busyRetryFor = 30 * time.Second
 )
 
 type Client struct {
@@ -32,6 +41,7 @@ type Client struct {
 	token     string
 	userAgent string
 	http      *http.Client
+	uploads   chan struct{}
 }
 
 type Config struct {
@@ -69,9 +79,72 @@ func (e *statusError) Error() string {
 	case http.StatusUnauthorized:
 		reason = "check that api_token matches the token file on the box"
 	case http.StatusNotFound:
-		reason = "check the endpoint, api.token_file and, for HTTPS, api.trusted_tls_proxy and the proxy's X-Forwarded-Proto header"
+		reason = "check the endpoint and api.token_file; for HTTPS, api.trusted_tls_proxy and the proxy's X-Forwarded-Proto header; " +
+			"for HTTP, that the connection reaches the manager on its own loopback, which a Docker-published port does not"
+	case http.StatusMisdirectedRequest:
+		reason = "add the endpoint's host name to manager.hosts or OPSBOX_MANAGER_HOSTS on the box"
 	}
 	return fmt.Sprintf("opsbox API %s returned HTTP %d (%s)", e.method, e.code, reason)
+}
+
+// managerRefusal matches the manager's own refusals in full. They carry no request
+// data, so an error can show them. Any other body stays out of errors, because a
+// proxy can echo a request, token and all, back in its error page.
+var managerRefusal = regexp.MustCompile(func() string {
+	messages := []string{
+		"That file path is not available for provisioning.",
+		"That file is part of the manager configuration.",
+		"That path goes through a symbolic link, so the file could land anywhere.",
+		"Part of that path is a file, not a directory.",
+		"That's a directory: add the file's name.",
+		"The request body arrived cut short.",
+		"Give it a value, or use Remove.",
+		"That value has a line break or a control character, or is too long.",
+		"The SSH directory must be inside the box's home.",
+		"There is already an SSH key; remove it first.",
+		"ssh-keygen couldn't make the key.",
+		"The existing SSH key's public half couldn't be derived.",
+		"Couldn't complete the provisioning request.",
+	}
+	reasons := []string{regexp.QuoteMeta(restrictedReason)}
+	for _, reason := range reservedNames {
+		reasons = append(reasons, regexp.QuoteMeta(reason))
+	}
+	patterns := []string{
+		// A failed write names only the operating system's reason, such as a full disk.
+		`The box couldn't save that file: [A-Za-z][A-Za-z ,'()-]{0,80}\.`,
+		// A refused name, which is not secret, and the manager's reason for it.
+		`[A-Za-z_][A-Za-z0-9_]{0,127}: (?:` + strings.Join(reasons, "|") + `)`,
+	}
+	for _, message := range messages {
+		patterns = append(patterns, regexp.QuoteMeta(message))
+	}
+	return `^(?:` + strings.Join(patterns, "|") + `)$`
+}())
+
+// requestTimeout gives a request 45 seconds plus one more for each 256 KiB it
+// sends, so the largest upload the manager accepts (64 MiB) has over five minutes.
+func requestTimeout(size int) time.Duration {
+	return 45*time.Second + time.Duration(size>>18)*time.Second
+}
+
+// proxyCredentials matches the user information in a URL, such as a proxy's password.
+var proxyCredentials = regexp.MustCompile(`://[^/?#@\s"]*@`)
+
+// connectionFailure says why a request got no response. Go's transport errors never
+// include request headers or bodies, and the request URL, which New keeps free of
+// credentials, is dropped. The exception is a proxy address from the environment
+// that Go can't parse: it quotes the raw value, which can hold a password.
+func connectionFailure(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	message := err.Error()
+	if strings.Contains(message, "invalid proxy address") {
+		return "the proxy address in HTTPS_PROXY or HTTP_PROXY is invalid"
+	}
+	return proxyCredentials.ReplaceAllString(message, "://")
 }
 
 func New(cfg Config) (*Client, error) {
@@ -83,10 +156,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	var transport http.RoundTripper
 	if endpoint.Scheme == "http" {
+		// The manager accepts plain HTTP only from its own loopback, and its Host
+		// check allows an IP address or exactly "localhost", not "localhost.".
 		host := endpoint.Hostname()
 		ip, _ := netip.ParseAddr(host)
-		if !ip.Unmap().IsLoopback() && !strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
-			return nil, errors.New("remote opsbox endpoints require HTTPS through a trusted TLS proxy")
+		if !ip.Unmap().IsLoopback() && !strings.EqualFold(host, "localhost") {
+			return nil, errors.New("an HTTP endpoint must be localhost or a loopback IP address; reach a remote box over HTTPS through a trusted TLS proxy")
 		}
 		if !cfg.AllowInsecureHTTP {
 			return nil, errors.New("set allow_insecure_http to use a loopback HTTP endpoint")
@@ -104,13 +179,14 @@ func New(cfg Config) (*Client, error) {
 		endpoint:  endpoint,
 		token:     token,
 		userAgent: cfg.UserAgent,
+		// Each request sets its own deadline (requestTimeout), so the client has none.
 		http: &http.Client{
-			Timeout:   45 * time.Second,
 			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
+		uploads: make(chan struct{}, uploadSlots),
 	}, nil
 }
 
@@ -120,7 +196,10 @@ func (c *Client) request(ctx context.Context, method, route, contentType string,
 	target := *c.endpoint
 	target.Path = strings.TrimRight(target.Path, "/") + "/api/v1/" + route
 	target.RawPath = ""
-	req, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(data))
+	timeout := requestTimeout(len(data))
+	requestCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(requestCtx, method, target.String(), bytes.NewReader(data))
 	if err != nil {
 		return errors.New("could not build the opsbox API request")
 	}
@@ -137,7 +216,10 @@ func (c *Client) request(ctx context.Context, method, route, contentType string,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("could not reach the opsbox API for %s", method)
+		if requestCtx.Err() != nil {
+			return fmt.Errorf("the opsbox API did not answer the %s request within %s", method, timeout)
+		}
+		return fmt.Errorf("could not reach the opsbox API for %s: %s", method, connectionFailure(err))
 	}
 	defer resp.Body.Close()
 
@@ -164,6 +246,8 @@ func (c *Client) request(ctx context.Context, method, route, contentType string,
 				case "files/.terraform.d/credentials.tfrc.json":
 					return errors.New("opsbox API PUT returned HTTP 400: supply a Terraform credentials JSON object containing only credentials with a token string for each host")
 				}
+			case resp.StatusCode != http.StatusRequestEntityTooLarge && managerRefusal.MatchString(detail.Error):
+				return fmt.Errorf("opsbox API %s returned HTTP %d: %s", method, resp.StatusCode, detail.Error)
 			}
 		}
 		return &statusError{method: method, code: resp.StatusCode}
@@ -188,6 +272,10 @@ func (c *Client) FileSizeLimit(ctx context.Context) (int64, error) {
 		MaxFileSizeBytes int64 `json:"max_file_size_bytes"`
 	}
 	err := c.request(ctx, http.MethodGet, "limits", "", nil, &result, "")
+	var status *statusError
+	if errors.As(err, &status) && status.code == http.StatusNotFound {
+		return 0, fmt.Errorf("%w. An opsbox build without the /api/v1/limits endpoint also answers 404, so update opsbox if the rest of the API works", err)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -211,17 +299,28 @@ func (c *Client) PutFile(ctx context.Context, path string, content []byte) (File
 	if err := ValidatePath(path); err != nil {
 		return result, err
 	}
+	select {
+	case c.uploads <- struct{}{}:
+		defer func() { <-c.uploads }()
+	case <-ctx.Done():
+		return result, ctx.Err()
+	}
+	// Uploads from the manager's page can still fill both slots. Back off
+	// exponentially, up to 4 seconds a wait, with jitter so that resources applied
+	// in parallel don't retry in step, until busyRetryFor runs out.
+	deadline := time.Now().Add(busyRetryFor)
 	var err error
-	const maxAttempts = 5
-	for attempt := range maxAttempts {
+	for attempt := 0; ; attempt++ {
 		err = c.request(ctx, http.MethodPut, "files/"+path, "application/octet-stream", content, &result, "")
-		if !errors.Is(err, uploadBusy) || attempt == maxAttempts-1 {
+		wait := (250 * time.Millisecond) << min(attempt, 4)
+		wait = wait/2 + rand.N(wait/2)
+		if !errors.Is(err, uploadBusy) || time.Now().Add(wait).After(deadline) {
 			break
 		}
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
-		case <-time.After((250 * time.Millisecond) << attempt):
+		case <-time.After(wait):
 		}
 	}
 	var status *statusError
@@ -265,17 +364,13 @@ func (c *Client) PutEnvironment(ctx context.Context, name, value string, hidden 
 	if err := ValidateEnvironmentName(name); err != nil {
 		return result, err
 	}
-	value = strings.TrimSpace(value)
-	if !utf8.ValidString(value) || value == "" || utf8.RuneCountInString(value) > 4096 ||
-		strings.ContainsFunc(value, func(r rune) bool {
-			return (r < 32 && r != '\t') || r == 127 || r == 0x85 || r == 0x2028 || r == 0x2029
-		}) {
-		return result, errors.New("environment value must be nonempty and at most 4096 characters, without line breaks or control characters")
+	if err := ValidateEnvironmentValue(value); err != nil {
+		return result, err
 	}
 	body, err := json.Marshal(struct {
 		Value  string `json:"value"`
 		Hidden bool   `json:"hidden"`
-	}{value, hidden})
+	}{strings.TrimSpace(value), hidden})
 	if err != nil {
 		return result, errors.New("could not encode the environment value")
 	}

@@ -43,17 +43,18 @@ func observeRevision(lastApplied types.String, observed string) (types.String, t
 	return lastApplied, types.BoolValue(lastApplied.ValueString() != observed)
 }
 
-// Validate identifiers during terraform validate and plan, and again in the
-// client when an identifier first becomes known during apply.
-type identifierValidator struct {
+// ruleValidator applies one of the manager's rules during terraform validate and
+// plan. The client applies it again when a value first becomes known during apply.
+// Write-only values reach validators too, so check must never echo the value.
+type ruleValidator struct {
 	description string
 	check       func(string) error
 }
 
-func (v identifierValidator) Description(context.Context) string         { return v.description }
-func (v identifierValidator) MarkdownDescription(context.Context) string { return v.description }
+func (v ruleValidator) Description(context.Context) string         { return v.description }
+func (v ruleValidator) MarkdownDescription(context.Context) string { return v.description }
 
-func (v identifierValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+func (v ruleValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
 		return
 	}

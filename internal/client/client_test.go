@@ -210,10 +210,11 @@ func TestTokenRules(t *testing.T) {
 }
 
 func TestHTTPRequiresLoopbackAndOptIn(t *testing.T) {
-	for _, host := range []string{"localhost", "LOCALHOST.", "127.0.0.2", "[::1]", "192.0.2.1", "localhost.example.invalid"} {
+	// The manager's Host check accepts "localhost" in any case, but not "localhost.".
+	for _, host := range []string{"localhost", "LOCALHOST", "localhost.", "127.0.0.2", "[::1]", "192.0.2.1", "localhost.example.invalid"} {
 		for _, optIn := range []bool{true, false} {
 			_, err := New(Config{Endpoint: "http://" + host, APIToken: fixtureToken, AllowInsecureHTTP: optIn})
-			want := optIn && host != "192.0.2.1" && host != "localhost.example.invalid"
+			want := optIn && host != "192.0.2.1" && host != "localhost.example.invalid" && host != "localhost."
 			if (err == nil) != want {
 				t.Errorf("host %s opt-in %t: %v", host, optIn, err)
 			}
