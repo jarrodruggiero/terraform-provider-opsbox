@@ -43,9 +43,10 @@ func observeRevision(lastApplied types.String, observed string) (types.String, t
 	return lastApplied, types.BoolValue(lastApplied.ValueString() != observed)
 }
 
-// ruleValidator applies one of the manager's rules during terraform validate and
-// plan. The client applies it again when a value first becomes known during apply.
-// Write-only values reach validators too, so check must never echo the value.
+// ruleValidator applies a rule during terraform validate and plan. Terraform
+// runs validators again in the plan it makes during apply, for values first
+// known then. Write-only values reach validators too, so check must never echo
+// the value.
 type ruleValidator struct {
 	description string
 	check       func(string) error

@@ -30,6 +30,11 @@ jobs:
           # GoReleaser reads the tags.
           fetch-depth: 0
           persist-credentials: false
+      # A tag on a commit that is not on main, such as one on a pull request's
+      # branch, publishes nothing. This guards against a mistaken tag; anyone
+      # who can push a tag can also change this file.
+      - name: Check that the tagged commit is on main
+        run: git merge-base --is-ancestor HEAD origin/main
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod

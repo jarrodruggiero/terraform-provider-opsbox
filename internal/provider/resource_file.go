@@ -168,12 +168,19 @@ func readFileContent(ctx context.Context, config tfsdk.Config, diags *diag.Diagn
 		diags.AddError("Invalid file contents", "Provide one value in content_wo or content_base64_wo.")
 		return nil, attr, false
 	}
-	if encoded.IsNull() {
-		return []byte(text.ValueString()), attr, true
+	content := []byte(text.ValueString())
+	if !encoded.IsNull() {
+		var err error
+		content, err = base64.StdEncoding.Strict().DecodeString(encoded.ValueString())
+		if err != nil {
+			diags.AddAttributeError(attr, "Invalid base64", "Supply standard base64-encoded file data.")
+			return nil, attr, false
+		}
 	}
-	content, err := base64.StdEncoding.Strict().DecodeString(encoded.ValueString())
-	if err != nil {
-		diags.AddAttributeError(attr, "Invalid base64", "Supply standard base64-encoded file data.")
+	// Base64 that is only line breaks decodes to nothing, even in strict mode,
+	// so the validators can't see it as empty. Check the bytes.
+	if len(content) == 0 {
+		diags.AddAttributeError(attr, "Empty opsbox file", emptyContents)
 		return nil, attr, false
 	}
 	return content, attr, true

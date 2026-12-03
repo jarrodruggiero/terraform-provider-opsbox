@@ -27,5 +27,5 @@ OPSBOX_SOURCE ?= ../opsbox
 
 .PHONY: test-manager
 test-manager:
-	@mkdir -p "$(GOTMPDIR)"
+	@mkdir -p "$(GOTMPDIR)" "$(TMP)"
 	PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(abspath $(OPSBOX_SOURCE))/rootfs/usr/local/lib:$(abspath $(OPSBOX_SOURCE))/tests/manager" python3 -m pytest -p no:cacheprovider -q --basetemp="$(TMP)/pytest" tests/test_manager.py

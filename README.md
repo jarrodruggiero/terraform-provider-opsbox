@@ -93,7 +93,7 @@ remove the resource. The provider never deletes a key it does not manage.
 - `opsbox_file` manages only the four paths above, so a configuration with any
   other path fails validation. Remove those resources from the configuration.
   The next plan drops them from state with a warning and leaves the files on
-  the box.
+  the box. Empty contents are refused too.
 - `opsbox_environment` refuses names that opsbox restricts. Remove those
   resources from the configuration, and Terraform deletes the saved overrides.
 - The provider reads the upload limit from `/api/v1/limits`, so update opsbox
@@ -122,14 +122,6 @@ CI runs `make check`, `make test` on Terraform 1.11 and the newest release, and
 `.github/workflows/test.yml`. A weekly run tests against opsbox's main instead,
 to catch a rule that opsbox changed.
 
-## Releasing
-
-Record the changes in `CHANGELOG.md`, then push a `v*` tag, such as `v0.2.0`, from
-main. The release workflow checks that the private registry will take the
-version, builds and signs the zips with GoReleaser, publishes them as a GitHub
-release, and uploads them to the registry with `cmd/tfc-upload`. It needs the
-repository secrets `TFC_PROVIDER_TOKEN`, `GPG_PRIVATE_KEY` and `PASSPHRASE`.
-
 Use `go build -o terraform-provider-opsbox .` to build the provider. To try the
 binary with Terraform before publishing, create a temporary Terraform CLI
 configuration containing the following, and point `TF_CLI_CONFIG_FILE` at it:
@@ -145,3 +137,19 @@ provider_installation {
 
 Run `terraform plan` with that configuration and your local binary. The
 override directory is the one containing the executable.
+
+## Releasing
+
+Record the changes in `CHANGELOG.md`, then push a `v*` tag, such as `v0.2.0`,
+on a commit on main. The release workflow:
+1. Stops if the tagged commit is not on main.
+2. Checks that the private registry will take the version.
+3. Builds and signs the zips with GoReleaser, and publishes them as a GitHub
+   release.
+4. Uploads them to the registry with `cmd/tfc-upload`.
+
+Before the first release:
+- Add the repository secrets `TFC_PROVIDER_TOKEN`, `GPG_PRIVATE_KEY` and
+  `PASSPHRASE`.
+- Make sure the registry already holds the provider `jarrodruggiero/opsbox`.
+  The workflow adds versions to it, but never creates it.

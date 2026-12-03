@@ -8,3 +8,4 @@
 *.tfvars.json
 *.coverage
 /.tmp/
+/dist/

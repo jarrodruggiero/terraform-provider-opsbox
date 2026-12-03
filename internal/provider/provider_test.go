@@ -506,6 +506,18 @@ resource "opsbox_file" "empty" {
 			ExpectError: regexp.MustCompile("Empty opsbox file"),
 		},
 		{
+			// Only a line break, which base64 decoding skips: nonempty to the
+			// validators, empty once decoded.
+			Config: providerBlock(box) + `
+resource "opsbox_file" "empty" {
+  path              = ".kube/config"
+  content_base64_wo = "\n"
+  content_version   = 1
+}`,
+			PlanOnly:    true,
+			ExpectError: regexp.MustCompile("Empty opsbox file"),
+		},
+		{
 			// Blank after trimming, which opsbox refuses: caught at plan, not mid-apply.
 			Config: providerBlock(box) + `
 resource "opsbox_environment" "blank" {

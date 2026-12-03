@@ -16,8 +16,10 @@ permissions:
   contents: read
 
 # A newer push to the same branch or pull request cancels the run before it.
+# The weekly run has a group of its own, so a push to main and the weekly run
+# never cancel each other.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -52,8 +54,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 1.11 is the first Terraform with write-only arguments, which every
-        # resource here takes, and the last is the newest.
+        # 1.11 is the first Terraform with write-only arguments, which the file
+        # and environment resources take, and the last is the newest.
         terraform:
           - 1.11.4
           - 1.17.2
