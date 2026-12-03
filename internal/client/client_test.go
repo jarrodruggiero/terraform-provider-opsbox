@@ -5,11 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const fixtureToken = "fixture-opsbox-client-token-00000000000000000000"
@@ -287,5 +291,233 @@ func TestBusyUploadRetry(t *testing.T) {
 				t.Fatalf("%d requests, error %v", calls.Load(), err)
 			}
 		})
+	}
+}
+
+func TestMisdirectedRequestNamesTheHostAllowlist(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusMisdirectedRequest)
+		io.WriteString(w, "Use this box's address, or add the name to OPSBOX_MANAGER_HOSTS.")
+	})
+	_, err := c.Environment(t.Context(), "TZ")
+	if err == nil || !strings.Contains(err.Error(), "HTTP 421") || !strings.Contains(err.Error(), "manager.hosts") {
+		t.Fatalf("expected a 421 diagnostic naming manager.hosts, got %v", err)
+	}
+}
+
+func TestConnectionFailureExplainsTLSErrors(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("the request reached a server whose certificate is not trusted")
+	}))
+	server.Config.ErrorLog = log.New(io.Discard, "", 0)
+	server.StartTLS()
+	defer server.Close()
+	c, err := New(Config{Endpoint: server.URL, APIToken: fixtureToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.SSHKey(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "could not reach the opsbox API for GET: ") ||
+		!strings.Contains(err.Error(), "certificate") || strings.Contains(err.Error(), fixtureToken) {
+		t.Fatalf("expected a TLS connection diagnostic without the token, got %v", err)
+	}
+}
+
+func TestConnectionFailureHidesProxyCredentials(t *testing.T) {
+	inputs := []struct {
+		err  error
+		want string
+	}{
+		{
+			err:  &url.Error{Op: "Get", URL: "https://opsbox.example.invalid/api/v1/ssh-key", Err: errors.New(`invalid proxy address "http://user:fixture-proxy-secret@proxy.example.invalid:3128": bad port`)},
+			want: "the proxy address in HTTPS_PROXY or HTTP_PROXY is invalid",
+		},
+		{
+			err:  errors.New("proxyconnect tcp: dial http://user:fixture-proxy-secret@proxy.example.invalid:3128: connection refused"),
+			want: "",
+		},
+		{
+			err:  &url.Error{Op: "Get", URL: "https://opsbox.example.invalid/api/v1/ssh-key", Err: errors.New("x509: certificate signed by unknown authority")},
+			want: "x509: certificate signed by unknown authority",
+		},
+	}
+	for i, tc := range inputs {
+		got := connectionFailure(tc.err)
+		if tc.want != "" && got != tc.want {
+			t.Errorf("connectionFailure[%d] = %q, want %q", i, got, tc.want)
+		}
+		if strings.Contains(got, "fixture-proxy-secret") {
+			t.Errorf("connectionFailure[%d] leaked proxy credentials: %q", i, got)
+		}
+		if i == 1 && !strings.Contains(got, "proxy.example.invalid:3128") {
+			t.Errorf("connectionFailure[%d] lost proxy address: %q", i, got)
+		}
+	}
+}
+
+func TestManagerRefusalsAreShownAndOtherBodiesAreNot(t *testing.T) {
+	rows := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+		secret string
+	}{
+		{"symbolic link", 400, `{"error":"That path goes through a symbolic link, so the file could land anywhere."}`, "HTTP 400: That path goes through a symbolic link, so the file could land anywhere.", ""},
+		{"full disk", 400, `{"error":"The box couldn't save that file: No space left on device."}`, "HTTP 400: The box couldn't save that file: No space left on device.", ""},
+		{"restricted name", 400, `{"error":"TZ: Set it in the container's environment or config.yaml if the box needs it."}`, "HTTP 400: TZ: Set it in the container's environment or config.yaml if the box needs it.", ""},
+		{"reserved name", 400, `{"error":"DISABLE_GROWTHBOOK: It turns Remote Control off."}`, "HTTP 400: DISABLE_GROWTHBOOK: It turns Remote Control off.", ""},
+		{"conflict", 409, `{"error":"The existing SSH key's public half couldn't be derived."}`, "HTTP 409: The existing SSH key's public half couldn't be derived.", ""},
+		{"known message with extra text", 400, `{"error":"That path goes through a symbolic link, so the file could land anywhere. fixture-echoed-secret"}`, "HTTP 400 (Bad Request)", "fixture-echoed-secret"},
+		{"write error with a path", 400, `{"error":"The box couldn't save that file: fixture-echoed-secret/1."}`, "HTTP 400 (Bad Request)", "fixture-echoed-secret"},
+		{"echoed token", 502, `{"error":"` + fixtureToken + `"}`, "HTTP 502", fixtureToken},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(row.status)
+				io.WriteString(w, row.body)
+			})
+			_, err := c.PutFile(t.Context(), ".talos/config", []byte("data"))
+			if err == nil || !strings.Contains(err.Error(), row.want) {
+				t.Fatalf("expected %q in error, got %v", row.want, err)
+			}
+			if row.secret != "" && strings.Contains(err.Error(), row.secret) {
+				t.Errorf("error leaked secret: %v", err)
+			}
+		})
+	}
+}
+
+func TestUploadsRunTwoAtATime(t *testing.T) {
+	var inFlight, maxSeen atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		n := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			m := maxSeen.Load()
+			if n <= m || maxSeen.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+		fmt.Fprint(w, `{"path":".talos/config","revision":"r","size":4}`)
+	})
+	var wg sync.WaitGroup
+	var errs [4]error
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = c.PutFile(t.Context(), ".talos/config", []byte("data"))
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("goroutine[%d]: %v", i, err)
+		}
+	}
+	if maxSeen.Load() != 2 {
+		t.Errorf("max concurrent uploads = %d, want 2", maxSeen.Load())
+	}
+}
+
+func TestBusyRetryStopsAtItsBudget(t *testing.T) {
+	old := busyRetryFor
+	busyRetryFor = time.Second
+	t.Cleanup(func() { busyRetryFor = old })
+	var calls atomic.Int32
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"error":"The box is handling other uploads. Try again."}`)
+	})
+	start := time.Now()
+	_, err := c.PutFile(t.Context(), ".talos/config", []byte("data"))
+	elapsed := time.Since(start)
+	if !errors.Is(err, uploadBusy) {
+		t.Errorf("expected uploadBusy, got %v", err)
+	}
+	if calls.Load() < 3 {
+		t.Errorf("expected at least 3 calls, got %d", calls.Load())
+	}
+	if elapsed >= 3*time.Second {
+		t.Errorf("retry did not stop in time: %v", elapsed)
+	}
+}
+
+func TestLimitsNotFoundSuggestsUpdatingOpsbox(t *testing.T) {
+	c := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		io.WriteString(w, `{"error":"Not found."}`)
+	})
+	_, err := c.FileSizeLimit(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "/api/v1/limits") || !strings.Contains(err.Error(), "api.trusted_tls_proxy") {
+		t.Fatalf("expected a 404 diagnostic mentioning /api/v1/limits and api.trusted_tls_proxy, got %v", err)
+	}
+}
+
+func TestReservedNamesGiveTheManagersReason(t *testing.T) {
+	if err := ValidateEnvironmentName("DISABLE_GROWTHBOOK"); err == nil || !strings.Contains(err.Error(), "It turns Remote Control off.") {
+		t.Errorf("DISABLE_GROWTHBOOK: expected error mentioning reason, got %v", err)
+	}
+	if err := ValidateEnvironmentName("HOME"); err == nil || !strings.Contains(err.Error(), "Everything on the box, its sign-in included, lives under it.") {
+		t.Errorf("HOME: expected error mentioning reason, got %v", err)
+	}
+	if err := ValidateEnvironmentName("EDITOR"); err == nil || !strings.Contains(err.Error(), "Set it in the container's environment or config.yaml if the box needs it.") {
+		t.Errorf("EDITOR: expected error mentioning reason, got %v", err)
+	}
+	if err := ValidateEnvironmentName("home"); err != nil {
+		t.Errorf("home: expected nil, got %v", err)
+	}
+}
+
+func TestEnvironmentValueRules(t *testing.T) {
+	valid := []string{
+		"x",
+		"  padded  ",
+		"a\tb",
+		strings.Repeat("é", 4096),
+		" " + strings.Repeat("x", 4096) + " ",
+	}
+	for i, v := range valid {
+		if err := ValidateEnvironmentValue(v); err != nil {
+			t.Errorf("valid[%d]: unexpected error: %v", i, err)
+		}
+	}
+	invalid := []string{
+		"",
+		"   ",
+		"a\nb",
+		"a\rb",
+		"a\x00b",
+		"a\x7fb",
+		"a\u0085b",
+		"a\u2028b",
+		"a\u2029b",
+		strings.Repeat("x", 4097),
+		"\xff",
+	}
+	for i, v := range invalid {
+		if err := ValidateEnvironmentValue(v); err == nil {
+			t.Errorf("invalid[%d]: expected error, got nil", i)
+		}
+	}
+	// The line break is inside the value: trimming would remove a trailing one.
+	if err := ValidateEnvironmentValue("fixture-secret-value\nmore"); err == nil || strings.Contains(err.Error(), "fixture-secret-value") {
+		t.Errorf("expected an error that does not mention the secret value, got %v", err)
+	}
+}
+
+func TestRequestTimeoutGrowsWithTheUpload(t *testing.T) {
+	if got := requestTimeout(0); got != 45*time.Second {
+		t.Errorf("requestTimeout(0) = %v, want %v", got, 45*time.Second)
+	}
+	if got := requestTimeout(256 << 10); got != 46*time.Second {
+		t.Errorf("requestTimeout(256<<10) = %v, want %v", got, 46*time.Second)
+	}
+	if got := requestTimeout(64 << 20); got != 301*time.Second {
+		t.Errorf("requestTimeout(64<<20) = %v, want %v", got, 301*time.Second)
 	}
 }
