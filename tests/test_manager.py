@@ -45,7 +45,7 @@ def terraform_env(provider_dir, tmp_path):
     cli = tmp_path / "terraform.rc"
     cli.write_text(
         'provider_installation {\n  dev_overrides {\n'
-        f'    "app.terraform.io/jarrodruggiero/opsbox" = {json.dumps(str(provider_dir))}\n'
+        f'    "registry.terraform.io/jarrodruggiero/opsbox" = {json.dumps(str(provider_dir))}\n'
         '  }\n  direct {}\n}\n'
     )
     return {"PATH": os.environ["PATH"], "CHECKPOINT_DISABLE": "1", "TF_CLI_CONFIG_FILE": str(cli)}
@@ -60,7 +60,7 @@ def test_environment_policy(terraform_env, tmp_path):
     names.update(name.lower() for name in list(names))
     resources = {name: {"name": name, "value_wo": "test", "value_version": 1} for name in names}
     (tmp_path / "policy.tf.json").write_text(json.dumps({
-        "terraform": {"required_providers": {"opsbox": {"source": "app.terraform.io/jarrodruggiero/opsbox"}}},
+        "terraform": {"required_providers": {"opsbox": {"source": "registry.terraform.io/jarrodruggiero/opsbox"}}},
         "resource": {"opsbox_environment": resources},
     }))
     result = subprocess.run(["terraform", "validate", "-json"], cwd=tmp_path, env=terraform_env,
@@ -120,7 +120,7 @@ def test_environment_value_policy(terraform_env, tmp_path):
 
     resources = {f"v{i}": {"name": "TZ", "value_wo": value, "value_version": 1} for i, value in enumerate(values)}
     (tmp_path / "values.tf.json").write_text(json.dumps({
-        "terraform": {"required_providers": {"opsbox": {"source": "app.terraform.io/jarrodruggiero/opsbox"}}},
+        "terraform": {"required_providers": {"opsbox": {"source": "registry.terraform.io/jarrodruggiero/opsbox"}}},
         "resource": {"opsbox_environment": resources},
     }))
     result = subprocess.run(["terraform", "validate", "-json"], cwd=tmp_path, env=terraform_env,

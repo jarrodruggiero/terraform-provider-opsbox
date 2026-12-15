@@ -2,7 +2,9 @@
 
 Provision credential files, environment overrides, and the box's SSH key through the
 [opsbox provisioning API](https://github.com/jarrodruggiero/opsbox#provisioning-api).
-The provider address is `app.terraform.io/jarrodruggiero/opsbox`.
+The provider address is `registry.terraform.io/jarrodruggiero/opsbox`
+(`source = "jarrodruggiero/opsbox"`). It isn't in the public Terraform Registry yet:
+releases are signed zips on this repository's GitHub releases.
 
 Use an opsbox build with the provisioning API and its `/api/v1/limits` endpoint.
 Set `api.token_file` or `OPSBOX_API_TOKEN_FILE` on the box to the absolute
@@ -129,7 +131,7 @@ configuration containing the following, and point `TF_CLI_CONFIG_FILE` at it:
 ```hcl
 provider_installation {
   dev_overrides {
-    "app.terraform.io/jarrodruggiero/opsbox" = "/absolute/path/to/terraform-provider-opsbox"
+    "registry.terraform.io/jarrodruggiero/opsbox" = "/absolute/path/to/terraform-provider-opsbox"
   }
   direct {}
 }
@@ -140,16 +142,14 @@ override directory is the one containing the executable.
 
 ## Releasing
 
-Record the changes in `CHANGELOG.md`, then push a `v*` tag, such as `v0.2.0`,
-on a commit on main. The release workflow:
-1. Stops if the tagged commit is not on main.
-2. Checks that the private registry will take the version.
-3. Builds and signs the zips with GoReleaser, and publishes them as a GitHub
-   release.
-4. Uploads them to the registry with `cmd/tfc-upload`.
+Record the changes in `CHANGELOG.md`, then push a `v*` tag, such as `v0.2.1`,
+on a commit on main. The release workflow stops if the tagged commit is not on
+main, then builds and signs the zips with GoReleaser and publishes them as a
+GitHub release. It needs the repository secrets `GPG_PRIVATE_KEY` and
+`PASSPHRASE`: the release key's private half, and its passphrase. The release
+key's fingerprint is `SIGNING_KEY` in the workflow, and the release stops if the
+imported key isn't that one.
 
-Before the first release:
-- Add the repository secrets `TFC_PROVIDER_TOKEN`, `GPG_PRIVATE_KEY` and
-  `PASSPHRASE`.
-- Make sure the registry already holds the provider `jarrodruggiero/opsbox`.
-  The workflow adds versions to it, but never creates it.
+A registry that GitHub's runners can't reach can take a release from there: a
+sync job copies each new GitHub release into it, and the registry checks the
+signature against the release key's public half.

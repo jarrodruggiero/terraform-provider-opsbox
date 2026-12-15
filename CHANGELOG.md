@@ -1,6 +1,14 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.1 (2026-12-16)
+
+The first 0.2 release: the v0.2.0 tag was pushed, but its release workflow
+published nothing. 0.2.1 has everything listed under 0.2.0, plus:
+
+- Releases are signed zips on the GitHub release, and a private registry
+  takes them from there. HCP Terraform's registry is no longer used.
+
+## 0.2.0 (never published)
 
 Breaking changes, to match the opsbox provisioning API:
 
@@ -28,7 +36,7 @@ Other changes:
 - At most two uploads run at once, and a busy box is retried for up to 30
   seconds. Large uploads get time to finish.
 - A key replaced outside Terraform is never deleted.
-- CI, Dependabot, and a release workflow that publishes to the private registry.
+- CI, Dependabot, and a release workflow.
 
 ## 0.1.0 (2026-12-02)
 

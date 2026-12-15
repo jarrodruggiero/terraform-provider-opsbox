@@ -18,7 +18,7 @@ import (
 	"github.com/jarrodruggiero/terraform-provider-opsbox/internal/client"
 )
 
-const Address = "app.terraform.io/jarrodruggiero/opsbox"
+const Address = "registry.terraform.io/jarrodruggiero/opsbox"
 
 type opsboxProvider struct {
 	version string

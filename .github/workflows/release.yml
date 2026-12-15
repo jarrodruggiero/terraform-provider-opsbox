@@ -1,9 +1,8 @@
-# A release, on a v* tag. The registry is checked first, so that a version it
-# would refuse publishes nothing. GoReleaser then builds the zips, signs their
-# checksums and publishes them on GitHub, and tfc-upload publishes them to the
-# HCP Terraform private registry. A version the registry has already is never
-# replaced. To run a failed release again, delete what it published first: the
-# version in the registry, and the GitHub release.
+# A release, on a v* tag. GoReleaser builds the zips, signs their checksums
+# and publishes them as a GitHub release. A sync job outside GitHub then
+# uploads that release into the private registry, which GitHub's runners can't
+# reach. To run a failed release again, delete the GitHub release and its tag,
+# or tag the next version.
 name: Release
 
 on:
@@ -16,8 +15,8 @@ permissions:
   contents: write
 
 env:
-  # The release signing key's fingerprint. Its last 16 characters are the
-  # registry's id of the key's public half.
+  # The release signing key's fingerprint. The registry checks each release's
+  # signature with the key's public half.
   SIGNING_KEY: 7C0FCFE04B09079E568A31E983D3F5F18F4D13F9
 
 jobs:
@@ -38,14 +37,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          # No cache: this job holds the signing key and the registry token,
-          # so it builds from nothing that another run left.
+          # No cache: this job holds the signing key, so it builds from
+          # nothing that another run left.
           cache: false
-      - name: Check that the registry will take this version
-        run: |
-          go run ./cmd/tfc-upload -preflight -organization jarrodruggiero -key-id "${SIGNING_KEY: -16}" -version "${GITHUB_REF_NAME#v}"
-        env:
-          TFC_PROVIDER_TOKEN: ${{ secrets.TFC_PROVIDER_TOKEN }}
       - name: Import the signing key
         id: gpg
         uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
@@ -57,7 +51,7 @@ jobs:
           IMPORTED: ${{ steps.gpg.outputs.fingerprint }}
         run: |
           if [ "$(printf %s "$IMPORTED" | tr a-f A-F)" != "$SIGNING_KEY" ]; then
-            echo "The imported key is $IMPORTED, not the release key $SIGNING_KEY, so the registry could not verify the signature."
+            echo "The imported key is $IMPORTED, not the release key $SIGNING_KEY, so the registry would refuse the release."
             exit 1
           fi
       # With go install, so that the Go checksum database vouches for what
@@ -73,8 +67,3 @@ jobs:
           # The tag that was pushed, not whichever of the commit's tags sorts
           # last.
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
-      - name: Publish to the private registry
-        run: |
-          go run ./cmd/tfc-upload -organization jarrodruggiero -key-id "${SIGNING_KEY: -16}" -version "${GITHUB_REF_NAME#v}" -dist dist
-        env:
-          TFC_PROVIDER_TOKEN: ${{ secrets.TFC_PROVIDER_TOKEN }}

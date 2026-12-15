@@ -2,7 +2,7 @@ terraform {
   required_version = ">= 1.11.0"
   required_providers {
     opsbox = {
-      source = "app.terraform.io/jarrodruggiero/opsbox"
+      source = "registry.terraform.io/jarrodruggiero/opsbox"
     }
   }
 }
