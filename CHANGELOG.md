@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.2.1 (2026-12-16)
+## 0.2.2 (2026-12-16)
+
+The first 0.2 release with files: 0.2.1's release failed to sign its
+checksums, and published nothing. Signing now gives gpg the passphrase
+directly (loopback) instead of through gpg-agent.
+
+## 0.2.1 (never published)
 
 The first 0.2 release: the v0.2.0 tag was pushed, but its release workflow
 published nothing. 0.2.1 has everything listed under 0.2.0, plus:

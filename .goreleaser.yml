@@ -38,10 +38,18 @@ checksum:
       name_template: '{{ .ProjectName }}_{{ .Version }}_manifest.json'
   name_template: '{{ .ProjectName }}_{{ .Version }}_SHA256SUMS'
   algorithm: sha256
+# gpg reads the passphrase from stdin (loopback), so signing never depends on
+# gpg-agent's cache or a pinentry, which has no terminal in CI. A wrong
+# passphrase then fails as "Bad passphrase", not "Inappropriate ioctl".
 signs:
   - artifacts: checksum
+    stdin: '{{ .Env.GPG_PASSPHRASE }}'
     args:
       - --batch
+      - --pinentry-mode
+      - loopback
+      - --passphrase-fd
+      - '0'
       - --local-user
       - '{{ .Env.GPG_FINGERPRINT }}'
       - --output

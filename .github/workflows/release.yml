@@ -64,6 +64,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GPG_FINGERPRINT: ${{ steps.gpg.outputs.fingerprint }}
+          # Read by .goreleaser.yml's signs.stdin, never on a command line.
+          GPG_PASSPHRASE: ${{ secrets.PASSPHRASE }}
           # The tag that was pushed, not whichever of the commit's tags sorts
           # last.
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
