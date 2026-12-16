@@ -1,10 +1,15 @@
 # Changelog
 
-## 0.2.2 (2026-12-16)
+## 0.2.3 (2026-12-16)
 
-The first 0.2 release with files: 0.2.1's release failed to sign its
-checksums, and published nothing. Signing now gives gpg the passphrase
-directly (loopback) instead of through gpg-agent.
+The first 0.2 release with files. 0.2.2 failed to sign: the old release key's
+stored passphrase didn't unlock it, so releases are now signed with a
+new key, BDBC69324C81DC253617EBF5FC10B49FB2D08EFE (key ID FC10B49FB2D08EFE).
+
+## 0.2.2 (never published)
+
+0.2.1's release failed to sign its checksums, and published nothing. Signing
+now gives gpg the passphrase directly (loopback) instead of through gpg-agent.
 
 ## 0.2.1 (never published)
 

@@ -17,7 +17,7 @@ permissions:
 env:
   # The release signing key's fingerprint. The registry checks each release's
   # signature with the key's public half.
-  SIGNING_KEY: 7C0FCFE04B09079E568A31E983D3F5F18F4D13F9
+  SIGNING_KEY: BDBC69324C81DC253617EBF5FC10B49FB2D08EFE
 
 jobs:
   release:
