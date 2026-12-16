@@ -1,10 +1,14 @@
 # Changelog
 
-## 0.2.3 (2026-12-16)
+## 0.2.4 (2026-12-16)
 
-The first 0.2 release with files. 0.2.2 failed to sign: the old release key's
-stored passphrase didn't unlock it, so releases are now signed with a
-new key, BDBC69324C81DC253617EBF5FC10B49FB2D08EFE (key ID FC10B49FB2D08EFE).
+The first 0.2 release with files. Releases are signed with the release key
+6D9511E7A8D1F5091E2011BBDD140B7D9BB09DCF (key ID DD140B7D9BB09DCF), which
+replaces one whose stored passphrase didn't unlock it.
+
+## 0.2.3 (never published)
+
+Its release failed to sign: the stored passphrase didn't match the key.
 
 ## 0.2.2 (never published)
 
