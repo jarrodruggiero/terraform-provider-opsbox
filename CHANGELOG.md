@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5 (unreleased)
+
+- The provider's address is `registry.terraform.io/jarrodruggiero/opsbox`, as
+  `source = "jarrodruggiero/opsbox"` spells it. Terraform reads it only when the
+  provider runs in debug mode, so installs from any registry keep working.
+
 ## 0.2.4 (2026-12-16)
 
 The first 0.2 release with files. Releases are signed with the release key

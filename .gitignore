@@ -9,3 +9,4 @@
 *.coverage
 /.tmp/
 /dist/
+__pycache__/
