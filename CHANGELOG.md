@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.5 (unreleased)
+## 0.2.5 (2026-12-17)
 
 - The provider's address is `registry.terraform.io/jarrodruggiero/opsbox`, as
   `source = "jarrodruggiero/opsbox"` spells it. Terraform reads it only when the
