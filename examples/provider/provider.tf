@@ -2,7 +2,8 @@ terraform {
   required_version = ">= 1.11.0"
   required_providers {
     opsbox = {
-      source = "registry.terraform.io/jarrodruggiero/opsbox"
+      source  = "jarrodruggiero/opsbox"
+      version = "~> 0.2.5"
     }
   }
 }
@@ -21,7 +22,7 @@ provider "opsbox" {
 resource "opsbox_file" "kubeconfig" {
   path            = ".kube/config"
   content_wo      = var.kubeconfig
-  content_version = 1
+  content_version = 1 # raise it to upload new contents
 }
 
 resource "opsbox_environment" "timezone" {
