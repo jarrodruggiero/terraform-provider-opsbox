@@ -43,7 +43,8 @@ Breaking changes, to match the opsbox provisioning API:
   the next plan drops it from state with a warning, and the file stays on the
   box.
 - `opsbox_environment` refuses the names opsbox restricts, and checks values
-  during planning.
+  during planning. Remove a resource for a restricted name from the
+  configuration, and Terraform deletes the saved override.
 - The provider reads the upload limit from `/api/v1/limits`, which older opsbox
   builds lack.
 - `opsbox_ssh_key` no longer adopts a key the box already has. Import it with
